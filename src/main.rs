@@ -4,6 +4,7 @@
 
 mod setup;
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
@@ -12,6 +13,7 @@ use std::process::exit;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
+use target_gc::compact::{self, Outcome};
 use target_gc::config::{self, Settings};
 use target_gc::discover::{self, Walk};
 use target_gc::disk::{self, Space};
@@ -62,7 +64,7 @@ fn main() {
             args.dir.as_deref(),
             &home,
         )),
-        "scan" | "run" | "propose" | "evict" | "review" => {
+        "scan" | "run" | "propose" | "evict" | "review" | "compact" => {
             let settings = match Settings::load(&config_path, &home) {
                 Ok(s) => s,
                 Err(e) => {
@@ -75,6 +77,7 @@ fn main() {
                 "run" => run(&settings, &home, &args),
                 "propose" => propose_cmd(&settings, &home, &args),
                 "evict" => evict_paths(&settings, &home, &args.paths),
+                "compact" => compact_cmd(&settings, &home, &args),
                 _ => review(&settings, &home),
             };
             exit(code);
@@ -216,19 +219,24 @@ fn trimmable(plan: &plan::Plan) -> Vec<&Target> {
         .collect()
 }
 
+/// Planning stops at `deadline`; the targets it did not reach wait for the
+/// next run. A set, not a scan of `evidence` per artifact: thousands of
+/// artifacts against thousands of lsof entries ran one run to 1116 s.
 fn trim_plans<'a>(
     targets: &[&'a Target],
     cutoff: SystemTime,
     evidence: &[Evidence],
     sources: &[protect::Source],
+    deadline: Instant,
 ) -> Vec<(&'a Target, trim::TrimPlan)> {
+    let in_use: HashSet<&Path> = evidence.iter().map(|e| e.path.as_path()).collect();
     let keep = |p: &Path| {
         let spelled = p.to_string_lossy();
-        evidence.iter().any(|e| e.path == p)
-            || sources.iter().any(|s| s.text.contains(spelled.as_ref()))
+        in_use.contains(p) || sources.iter().any(|s| s.text.contains(spelled.as_ref()))
     };
     targets
         .iter()
+        .take_while(|_| Instant::now() < deadline)
         .filter(|t| liveness::held_lock(&t.path).is_none())
         .map(|t| (*t, trim::plan(&t.path, cutoff, &keep)))
         .filter(|(_, p)| !p.artifacts.is_empty())
@@ -388,6 +396,14 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         return 0;
     };
 
+    // First: a scan uses nearly the whole deadline, so a compaction placed
+    // after it would never fit. It returns space earlier runs freed, takes
+    // time only when due, and the scan that hour gets what is left.
+    let compacted = if args.dry_run {
+        Vec::new()
+    } else {
+        compactions(settings, &state_dir, deadline, false)
+    };
     let s = match survey(settings, home, walk_deadline(started, settings)) {
         Ok(s) => s,
         Err(e) => return fail(&state_dir, &e, args),
@@ -399,7 +415,13 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
     };
     let plan = merged(&volumes);
     let trims = settings.trim_after.map_or_else(Vec::new, |after| {
-        trim_plans(&trimmable(&plan), now - after, &s.evidence, &s.sources)
+        trim_plans(
+            &trimmable(&plan),
+            now - after,
+            &s.evidence,
+            &s.sources,
+            deadline,
+        )
     });
     let node_held = s.node.iter().filter(|(_, h)| h.is_some()).count();
     let node_due = settings
@@ -434,6 +456,7 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
                 println!("  {}", propose::describe(p));
             }
         }
+        print_compactions(&compactions(settings, &state_dir, deadline, true));
         return 0;
     }
 
@@ -625,6 +648,18 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         proposals_from(&plan, &evidence, min, deadline, now)
     });
     save_proposals(&state_dir, &proposals);
+
+    let compact_errors: Vec<String> = compacted
+        .iter()
+        .filter_map(|(i, o)| match o {
+            Outcome::Failed(why) => Some(format!("compact {}: {why}", i.display())),
+            _ => None,
+        })
+        .collect();
+    let compact_failed = !compact_errors.is_empty();
+    if !args.json && (!args.quiet || compact_failed) {
+        print_compactions(&compacted);
+    }
     let proposed: u64 = proposals.iter().map(|p| p.allocated).sum();
     free[0] = available;
     let still_low = volumes
@@ -633,12 +668,12 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         .any(|(v, f)| v.plan.pressure && *f < v.policy.keep_free);
     let record = Record {
         finished_at: state::now_secs(),
-        exit_code: i32::from(still_low),
+        exit_code: i32::from(still_low || compact_failed),
         available_before: s.space.available,
         available_after: available,
         evicted,
         held: plan.held.len(),
-        error: None,
+        error: compact_failed.then(|| compact_errors.join("; ")),
     };
     let detail = json!({
         "log": log,
@@ -650,6 +685,7 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         "proposed": proposals.len(),
         "proposed_allocated": proposed,
         "proposal_sizing_incomplete": sizing_cut,
+        "compacted": compacted.iter().map(|(i, o)| o.to_json(i)).collect::<Vec<_>>(),
         "unreadable_dirs": s.unreadable,
         "scan_incomplete": s.incomplete,
         "seconds": started.elapsed().as_secs(),
@@ -920,6 +956,122 @@ fn sweep_scratch(recent: &[Target]) -> usize {
         .filter(|t| t.path.is_dir() && liveness::held_lock(&t.path).is_none())
         .map(|t| scratch::sweep(&scratch::inspect(&t.path, cutoff)).0)
         .sum()
+}
+
+fn compactions(
+    settings: &Settings,
+    state_dir: &Path,
+    deadline: Instant,
+    dry_run: bool,
+) -> Vec<(PathBuf, Outcome)> {
+    let _ = fs::create_dir_all(state_dir);
+    compact::run(&compact::Options {
+        images: &settings.compact_images,
+        min: settings.compact_min,
+        force_holders: &settings.compact_force_holders,
+        state_dir,
+        deadline,
+        dry_run,
+    })
+}
+
+fn holder_names(holders: &[compact::Holder]) -> String {
+    holders
+        .iter()
+        .map(|h| format!("pid {} ({})", h.pid, h.command))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn print_compactions(items: &[(PathBuf, Outcome)]) {
+    for (image, outcome) in items {
+        let image = image.display();
+        match outcome {
+            Outcome::NotDue { estimate } => {
+                println!(
+                    "compact  {image} — not due, {} to give back",
+                    human_bytes(*estimate)
+                );
+            }
+            Outcome::Due { estimate, forced } => {
+                let forced = if forced.is_empty() {
+                    String::new()
+                } else {
+                    format!(", forcing the detach past {}", holder_names(forced))
+                };
+                println!(
+                    "compact  {image} — would compact, up to {} to give back{forced}",
+                    human_bytes(*estimate)
+                );
+            }
+            Outcome::Deferred(why) => println!("compact  {image} — deferred: {why}"),
+            Outcome::Compacted {
+                forced,
+                reclaimed,
+                hidden,
+                host_before,
+                host_after,
+            } => {
+                let forced = if forced.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (detach forced past {})", holder_names(forced))
+                };
+                println!(
+                    "compacted {image}{forced} — {}; drive free space moved {}",
+                    reclaimed.as_deref().unwrap_or("hdiutil reported no total"),
+                    human_bytes(host_after.saturating_sub(*host_before))
+                );
+                print_hidden(hidden);
+            }
+            Outcome::Reattached { mount, hidden } => {
+                println!(
+                    "attached {image} again at {} (a previous run left it detached)",
+                    mount.display()
+                );
+                print_hidden(hidden);
+            }
+            Outcome::Failed(why) => println!("FAILED   compact {image} — {why}"),
+        }
+    }
+}
+
+fn print_hidden(hidden: &[PathBuf]) {
+    for p in hidden {
+        println!(
+            "WARNING  {} was written while the image was detached; it is hidden under the volume now",
+            p.display()
+        );
+    }
+}
+
+/// The compaction step alone, under the run lock so it never overlaps a run.
+fn compact_cmd(settings: &Settings, home: &Path, args: &Args) -> i32 {
+    let state_dir = config::state_dir(home);
+    let quiet_json = |message: &str| {
+        if args.json {
+            println!("[]");
+        } else {
+            println!("target-gc: {message}");
+        }
+    };
+    let Some(_lock) = run_lock(&state_dir) else {
+        quiet_json("another run is in progress");
+        return 0;
+    };
+    if settings.compact_images.is_empty() {
+        quiet_json("compact_images is empty; nothing to compact");
+        return 0;
+    }
+    let deadline = Instant::now() + settings.deadline;
+    let items = compactions(settings, &state_dir, deadline, args.dry_run);
+    if args.json {
+        let list: Vec<Value> = items.iter().map(|(i, o)| o.to_json(i)).collect();
+        println!("{}", Value::Array(list));
+    } else {
+        print_compactions(&items);
+    }
+    i32::from(items.iter().any(|(_, o)| o.is_failure()))
 }
 
 fn run_lock(state_dir: &Path) -> Option<File> {

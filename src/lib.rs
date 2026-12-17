@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub mod bounded;
+pub mod compact;
 pub mod config;
 pub mod discover;
 pub mod disk;

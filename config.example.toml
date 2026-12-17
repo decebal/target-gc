@@ -53,6 +53,20 @@ bloat_min_size = "5G"
 # min_idle_days.
 node_modules_idle_days = "60"
 
+# APFS sparse bundles to compact once space inside them is freed: a delete
+# inside the image gives nothing back to the drive holding it until the image
+# is detached, compacted and attached again. Absolute paths to .sparsebundle
+# or .sparseimage; empty turns this off.
+compact_images = []
+
+# Compact only when the drive would get at least this back, past what the
+# previous compaction could not reclaim.
+compact_min_size = "10G"
+
+# A process with a file open on the image defers the compaction to the next
+# run, unless every holder is one of these; then the detach is forced.
+compact_force_holders = ["rust-analyzer-proc-macro-srv"]
+
 # Paths never touched.
 protect = []
 

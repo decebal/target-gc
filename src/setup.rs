@@ -184,6 +184,9 @@ USAGE:
     target-gc review                       ask y/n for each saved proposal, then evict the yeses
     target-gc hook                         one line for a session, only when something is wrong
                                            or proposals wait for approval
+    target-gc compact [--dry-run] [--json] detach, compact and attach again each compact_images
+                                           sparse bundle with compact_min_size to give back to
+                                           its drive (also the first step of `run`)
     target-gc install [--dry-run]          schedule `run` hourly (launchd / systemd user timer)
     target-gc uninstall                    remove the schedule
     target-gc skill [install] [--dir <d>]  print the Claude Code skill, or write it to

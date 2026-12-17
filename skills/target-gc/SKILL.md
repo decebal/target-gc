@@ -86,6 +86,17 @@ If `target-gc` is not installed: `cargo install target-gc` (or
    which lists every eviction, every refusal and every held directory;
    approved evictions are in `approved.jsonl` beside it.
 
+## When a build volume is a disk image
+
+Deleting inside an APFS sparse bundle frees space in the image, not on the
+drive that holds it. If `df` on the image shows free space while its drive is
+full, list the bundle in `compact_images`, then `target-gc compact --dry-run`
+shows what it would give back and who holds the image. `target-gc compact`
+does it now; the hourly run does it first, before its scan, whenever it
+is due. Do not run `hdiutil
+detach -force` by hand: the tool forces only past the holders configured, and
+attaches the image again.
+
 ## When the disk is still full after a run
 
 Ask about the proposals first (step 4). Everything else remaining is held for
@@ -108,6 +119,9 @@ the user's call, and a killed cold build costs more than the space it frees.
 | `trim_after_days` | `"3"` | Superseded `deps/` artifacts older than this are trimmed from kept directories; `"0"` = never |
 | `bloat_min_size` | `"5G"` | Unused directories this big are proposed for approval whatever their age; `"0"` = never |
 | `node_modules_idle_days` | `"60"` | A project's `node_modules` is removed once its checkout is idle this long and nothing uses or names it; `"0"` = never |
+| `compact_images` | `[]` | APFS sparse bundles (absolute paths) the run compacts once space inside them is freed: detach, `hdiutil compact`, attach at the same mount point |
+| `compact_min_size` | `"10G"` | Compact only when the drive would get at least this back |
+| `compact_force_holders` | `["rust-analyzer-proc-macro-srv"]` | The only processes a detach is forced past; any other holder defers the compaction to the next run |
 | `protect` | `[]` | Paths never touched |
 | `scan_files` | shell rc files, `~/.claude.json`, … | Files that may name a binary inside a build directory |
 
@@ -120,7 +134,9 @@ on macOS, a systemd user timer on Linux). `target-gc hook` prints one line at
 session start only when the disk is under the floor, the last run failed, no
 run has happened for three hours, or proposals wait for approval. A proposal
 line is a request to ask the user (step 4), not information to pass over. On macOS check the job with
-`launchctl print gui/$(id -u)/dev.target-gc`.
+`launchctl print gui/$(id -u)/dev.target-gc`. `last exit code = 78:
+EX_CONFIG` after the binary was reinstalled means launchd refuses the new
+executable: run `target-gc install` again.
 
 ## Limits to state when reporting
 

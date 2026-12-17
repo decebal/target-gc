@@ -127,3 +127,22 @@ fn trash_is_finished_only_when_it_is_ours() {
     assert!(not_ours.exists() && untagged.exists());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_delete_that_stops_partway_keeps_the_tag_so_the_next_run_finishes_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch("trash-tag-last");
+    let trash = cargo_target(&root.join(".target-gc-trash.target.1.2"));
+    let stuck = trash.join("zz-stuck");
+    fs::create_dir_all(&stuck).expect("mkdir");
+    fs::write(stuck.join("file"), b"x").expect("write");
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).expect("chmod");
+
+    assert!(remove_trash(&trash).is_err());
+    assert!(trash.join("CACHEDIR.TAG").is_file());
+
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).expect("chmod back");
+    remove_trash(&trash).expect("finish");
+    assert!(!trash.exists());
+    let _ = fs::remove_dir_all(&root);
+}
