@@ -95,6 +95,21 @@ fn a_root_behind_a_symlink_is_stored_as_its_real_path() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Listing a worktree folder before home keeps both, in that order: dropping
+/// home loses every other build directory, and dropping the worktree folder
+/// lets the rest of home spend the walk's deadline first.
+#[test]
+fn a_root_listed_before_a_broader_one_keeps_both_in_order() {
+    let base = std::env::temp_dir().join(format!("target-gc-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("wt")).expect("mkdir");
+    let real = std::fs::canonicalize(&base).expect("canonicalize");
+
+    let roots = canonical_roots(vec![base.join("wt"), base.clone()], Path::new("/Users/me"));
+    assert_eq!(roots, vec![real.join("wt"), real]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A configured writer adds to the defaults; listing one must not drop `dx`.
 #[test]
 fn writers_extend_the_defaults() {

@@ -252,17 +252,19 @@ pub fn default_roots(home: &Path) -> Vec<PathBuf> {
     canonical_roots(raw, home)
 }
 
-/// Roots resolved to real paths, nested ones dropped. `/tmp` is a symlink on
+/// Roots resolved to real paths, in the order given. `/tmp` is a symlink on
 /// macOS and process evidence reports `/private/tmp/…`, so a root left as
 /// `/tmp` never matches a dev server's cwd and evicts under it.
+///
+/// A root inside one listed EARLIER is dropped: the earlier walk covers it. A
+/// root listed BEFORE a broader one is kept, so it is walked first and cannot
+/// lose the deadline to the rest of the broader tree; the broader walk skips
+/// it ([`crate::discover::find`]).
 pub fn canonical_roots(raw: Vec<PathBuf>, home: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for r in raw {
         let real = std::fs::canonicalize(&r).unwrap_or(r);
-        if !roots
-            .iter()
-            .any(|kept| real.starts_with(kept) || kept.starts_with(&real))
-        {
+        if !roots.iter().any(|kept| real.starts_with(kept)) {
             roots.push(real);
         }
     }

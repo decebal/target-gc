@@ -127,3 +127,48 @@ fn a_cross_builds_activity_counts_too() {
     assert!(SystemTime::now().duration_since(fresh).expect("past") < DAY);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Cargo writes the tag only into a directory it creates. A `target/` an
+/// editor's check run made first, or a copy of one, has no tag and still
+/// holds builds.
+#[test]
+fn an_untagged_directory_cargo_built_into_is_found() {
+    let root = scratch("untagged");
+    let target = cargo_target(&root.join("proj/target"));
+    fs::remove_file(target.join("CACHEDIR.TAG")).expect("untag");
+    fs::write(target.join(".rustc_info.json"), "{}").expect("rustc info");
+    assert!(is_cargo_build_dir(&target));
+    let found = walk_all(&root);
+    assert_eq!(found.targets.len(), 1);
+    assert_eq!(found.targets[0].path, target);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rustc_info_without_cargos_locks_is_not_a_build_directory() {
+    let root = scratch("rustc-info-only");
+    let dir = root.join("proj/target");
+    fs::create_dir_all(dir.join("debug/deps")).expect("mkdir");
+    fs::write(dir.join(".rustc_info.json"), "{}").expect("rustc info");
+    assert!(!is_cargo_build_dir(&dir));
+    assert!(walk_all(&root).targets.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A root listed before a broader one is walked on its own and skipped by the
+/// broader walk, so its build directories are found once.
+#[test]
+fn a_nested_root_is_walked_once() {
+    let root = scratch("nested-root");
+    let inner = root.join("worktrees");
+    let target = cargo_target(&inner.join("slot-1/target"));
+    let found = find(&Walk {
+        roots: &[inner, root.clone()],
+        skip_paths: &[],
+        max_depth: 12,
+        deadline: Instant::now() + Duration::from_secs(30),
+    });
+    let paths: Vec<_> = found.targets.iter().map(|t| t.path.clone()).collect();
+    assert_eq!(paths, vec![target]);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1,7 +1,9 @@
 //! Finding Cargo build directories under a set of roots.
 //!
-//! A directory counts only when it holds the `CACHEDIR.TAG` Cargo writes, and
-//! the tag says Cargo wrote it. The name is never evidence: a directory called
+//! A directory counts only when Cargo's own files say Cargo built there: the
+//! `CACHEDIR.TAG` Cargo writes, or, where Cargo found the directory already
+//! made and wrote no tag, its `.rustc_info.json` beside a profile directory
+//! holding Cargo's locks. The name is never evidence: a directory called
 //! `target` inside `node_modules` is a package's source, and a build directory
 //! moved by `CARGO_TARGET_DIR` or `build.target-dir` may be called anything.
 
@@ -16,6 +18,8 @@ const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 /// What Cargo writes on the tag's second line. Other tools use the same
 /// signature for their own caches, so the signature alone is not enough.
 const CARGO_TAG_MARK: &str = "created by cargo";
+/// Cargo's cache of `rustc -vV`, written at the root of every build directory.
+const RUSTC_INFO: &str = ".rustc_info.json";
 
 /// Prefix of a build directory already renamed aside for deletion by an
 /// earlier run that was interrupted before the delete finished.
@@ -63,9 +67,12 @@ pub struct Walk<'a> {
     pub deadline: Instant,
 }
 
+/// Walks the roots in the order given, each to completion before the next, so
+/// the roots listed first are the ones a deadline cannot cut.
 pub fn find(walk: &Walk<'_>) -> Found {
     let mut found = Found::default();
-    let mut stack: Vec<(PathBuf, usize)> = walk.roots.iter().map(|r| (r.clone(), 0)).collect();
+    let mut stack: Vec<(PathBuf, usize)> =
+        walk.roots.iter().rev().map(|r| (r.clone(), 0)).collect();
 
     while let Some((dir, depth)) = stack.pop() {
         if Instant::now() >= walk.deadline {
@@ -86,7 +93,9 @@ pub fn find(walk: &Walk<'_>) -> Found {
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if walk.skip_paths.contains(&path) {
+            // A nested root is walked on its own; reaching it again through a
+            // broader root would list its build directories twice.
+            if walk.skip_paths.contains(&path) || walk.roots.contains(&path) {
                 continue;
             }
             if name == node::DIR_NAME {
@@ -134,12 +143,27 @@ pub fn target_at(path: PathBuf) -> Target {
     }
 }
 
-/// `true` when `dir` holds a `CACHEDIR.TAG` that Cargo wrote.
+/// `true` when Cargo built into `dir`: it holds a `CACHEDIR.TAG` Cargo wrote,
+/// or Cargo's own root file and a profile directory with Cargo's locks.
 pub fn is_cargo_build_dir(dir: &Path) -> bool {
+    has_cargo_tag(dir) || is_untagged_cargo_build_dir(dir)
+}
+
+fn has_cargo_tag(dir: &Path) -> bool {
     let Ok(tag) = fs::read_to_string(dir.join("CACHEDIR.TAG")) else {
         return false;
     };
     tag.starts_with(CACHEDIR_SIGNATURE) && tag.contains(CARGO_TAG_MARK)
+}
+
+/// Cargo writes the tag only when it creates the directory. One something else
+/// created first (an editor's check run, `mkdir target/tmp`, or a copy of
+/// such a directory) never gets one, yet it holds builds like any other. Cargo
+/// rewrites `.rustc_info.json` at its root on every build, and a profile
+/// directory holds Cargo's lock files; together they are Cargo's, whatever
+/// the directory is called.
+fn is_untagged_cargo_build_dir(dir: &Path) -> bool {
+    dir.join(RUSTC_INFO).is_file() && !profile_dirs(dir).is_empty()
 }
 
 /// A profile directory is where Cargo keeps its lock files: `<target>/debug`,

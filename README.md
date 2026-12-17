@@ -37,7 +37,7 @@ of running `rm -rf target/`.
 
 | | |
 |---|---|
-| **Finds build dirs by** | Cargo's own `CACHEDIR.TAG`, never by the name `target` |
+| **Finds build dirs by** | Cargo's own `CACHEDIR.TAG`, or its `.rustc_info.json` beside a locked profile directory; never by the name `target` |
 | **Keeps a build dir when** | a build holds its lock, a program runs from it, a dev server or watcher works in its project, or a service file names its binary |
 | **Deletes** | after a rename aside, holding every Cargo lock, so a build that starts meanwhile builds cold instead of into a half-deleted directory |
 | **Reports** | free space measured with `df` before and after every eviction, in `last-run.json` |
@@ -74,7 +74,7 @@ Without the plugin, `target-gc skill install` writes the same skill to
 
 | | |
 |---|---|
-| **Finds** | Every directory holding the `CACHEDIR.TAG` Cargo writes, under the configured roots (default: home, `/tmp` and `$TMPDIR`, where agent worktrees often live). A directory merely *named* `target` is somebody's source, and is never touched |
+| **Finds** | Every directory holding the `CACHEDIR.TAG` Cargo writes, or, where Cargo found the directory already made and wrote no tag, its `.rustc_info.json` beside a profile directory with Cargo's locks, under the configured roots (walked in the order listed) (default: home, `/tmp` and `$TMPDIR`, where agent worktrees often live). A directory merely *named* `target` is somebody's source, and is never touched |
 | **Holds** | A directory whose Cargo profile lock is held (`<target>/[<triple>/]<profile>/.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`), whose project is the cwd of a known build writer (`cargo`, `cargo-watch`, `cargo-leptos`, `cargo-nextest`, `cargo-llvm-cov`, `bacon`, `dx`, `trunk`, `watchexec`, `rust-analyzer`, plus `writers` from the config), whose files include a running executable, or whose path a launchd plist, systemd unit or listed config file names |
 | **Evicts** | Directories idle past `max_idle_days` (30); and when free space is under `keep_free` (10%), the least recently built until it reaches `target_free` (20%). Without pressure, nothing built in the last `min_idle_days` (2); under pressure, nothing built in the last `pressure_min_idle_hours` (1) in a project no process sits in, because a full disk fails every build and an evicted directory nobody is near costs one rebuild |
 | **Trims** | In a directory built recently, or kept because a service names a binary in it: `deps/` artifacts superseded by two newer hashes of the same crate and untouched for `trim_after_days` (3). Cargo never deletes an old hash; one cloned build directory carried sixteen 230 MB copies of the same test binary. Every Cargo lock is held while it deletes, and a removed artifact costs at most a rebuild of that crate |
