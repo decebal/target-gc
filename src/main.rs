@@ -250,6 +250,74 @@ fn policy(settings: &Settings, space: Space) -> Result<Policy, String> {
     })
 }
 
+/// One volume's plan. Pressure belongs to a volume: evicting a build
+/// directory frees space only on the volume it sits on, so a full external
+/// drive is relieved from its own directories and the home volume's pressure
+/// never costs a directory elsewhere.
+struct VolumePlan {
+    /// A path on the volume, for `df`.
+    probe: PathBuf,
+    space: Space,
+    policy: Policy,
+    plan: plan::Plan,
+}
+
+/// Candidates grouped by the volume they sit on, each planned against that
+/// volume's free space. The home volume comes first.
+fn volume_plans(
+    candidates: Vec<Candidate>,
+    settings: &Settings,
+    home: &Path,
+    home_space: Space,
+    now: SystemTime,
+) -> Result<Vec<VolumePlan>, String> {
+    let dev_of = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+    let groups = plan::by_volume(candidates, home, &dev_of);
+    let mut out = Vec::with_capacity(groups.len());
+    for (
+        i,
+        plan::VolumeGroup {
+            probe, candidates, ..
+        },
+    ) in groups.into_iter().enumerate()
+    {
+        let space = if i == 0 {
+            home_space
+        } else {
+            // A volume df cannot read is planned without pressure: expiry
+            // still applies, a guessed free-space figure never does.
+            disk::space(&probe).unwrap_or(Space {
+                total: 0,
+                available: u64::MAX,
+            })
+        };
+        let policy = policy(settings, space)?;
+        let plan = plan::plan(candidates, &policy, space.available, now);
+        out.push(VolumePlan {
+            probe,
+            space,
+            policy,
+            plan,
+        });
+    }
+    Ok(out)
+}
+
+/// Every volume's plan as one, for the steps that do not depend on a
+/// volume's free space: trims, proposals, the scratch sweep and the record.
+fn merged(volumes: &[VolumePlan]) -> plan::Plan {
+    let mut out = plan::Plan::default();
+    for v in volumes {
+        out.expired.extend(v.plan.expired.iter().cloned());
+        out.queue.extend(v.plan.queue.iter().cloned());
+        out.held.extend(v.plan.held.iter().cloned());
+        out.young.extend(v.plan.young.iter().cloned());
+        out.recent.extend(v.plan.recent.iter().cloned());
+        out.pressure |= v.plan.pressure;
+    }
+    out
+}
+
 fn scan(settings: &Settings, home: &Path, args: &Args) -> i32 {
     let s = match survey(settings, home, walk_deadline(Instant::now(), settings)) {
         Ok(s) => s,
@@ -324,13 +392,12 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&state_dir, &e, args),
     };
-    let policy = match policy(settings, s.space) {
-        Ok(p) => p,
+    let now = SystemTime::now();
+    let volumes = match volume_plans(s.candidates, settings, home, s.space, now) {
+        Ok(v) => v,
         Err(e) => return fail(&state_dir, &e, args),
     };
-    let home_dev = fs::metadata(home).map(|m| m.dev()).ok();
-    let now = SystemTime::now();
-    let plan = plan::plan(s.candidates, &policy, s.space.available, now);
+    let plan = merged(&volumes);
     let trims = settings.trim_after.map_or_else(Vec::new, |after| {
         trim_plans(&trimmable(&plan), now - after, &s.evidence, &s.sources)
     });
@@ -340,7 +407,7 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         .map_or_else(Vec::new, |idle| node::expired(s.node, idle, now));
 
     if args.dry_run {
-        print_plan(&plan, &policy, s.space, now);
+        print_plan(&volumes, now, deadline);
         print_trims(&trims);
         if let Some(idle) = settings.node_idle {
             println!(
@@ -380,11 +447,11 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         log.push(json!({ "trash": trash, "error": result.err() }));
     }
 
-    let mut available = s.space.available;
+    let mut free: Vec<u64> = volumes.iter().map(|v| v.space.available).collect();
     let mut evidence = s.evidence;
     let mut evidence_at = Instant::now();
     let mut evicted = 0usize;
-    let mut run_one = |target: &Target, available: &mut u64, log: &mut Vec<Value>| {
+    let mut run_one = |target: &Target, probe: &Path, available: &mut u64, log: &mut Vec<Value>| {
         if evidence_at.elapsed() > EVIDENCE_TTL {
             match liveness::snapshot() {
                 Some(fresh) => {
@@ -394,17 +461,17 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
                 None => return false,
             }
         }
-        let allocated = discover::allocated_bytes(&target.path);
+        let allocated = discover::allocated_bytes_until(&target.path, Some(deadline));
         let before = *available;
-        let result = if target.idle(now) < policy.min_idle && liveness::occupied(target, &evidence)
-        {
-            Err(Refusal::Skipped(
-                "a process moved into the project since the scan".into(),
-            ))
-        } else {
-            evict::evict(target, &evidence, &settings.writers)
-        };
-        let after = disk::space(home).map_or(before, |sp| sp.available);
+        let result =
+            if target.idle(now) < settings.min_idle && liveness::occupied(target, &evidence) {
+                Err(Refusal::Skipped(
+                    "a process moved into the project since the scan".into(),
+                ))
+            } else {
+                evict::evict(target, &evidence, &settings.writers)
+            };
+        let after = disk::space(probe).map_or(before, |sp| sp.available);
         *available = after;
         let idle = human_age(target.idle(now));
         match result {
@@ -413,7 +480,7 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
                 println!(
                     "evicted  {} (idle {idle}) — {} allocated, free space moved {}",
                     target.path.display(),
-                    human_bytes(allocated),
+                    allocated.map_or_else(|| "?".to_string(), human_bytes),
                     human_bytes(freed)
                 );
                 log.push(json!({
@@ -439,23 +506,29 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         }
     };
 
-    for target in &plan.expired {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if run_one(target, &mut available, &mut log) {
-            evicted += 1;
-        }
-    }
-    for target in &plan.queue {
-        if Instant::now() >= deadline || !plan::keep_evicting(&policy, plan.pressure, available) {
-            break;
-        }
-        let same_volume = fs::metadata(&target.path).map(|m| m.dev()).ok() == home_dev;
-        if same_volume && run_one(target, &mut available, &mut log) {
-            evicted += 1;
+    for (v, available) in volumes.iter().zip(free.iter_mut()) {
+        for target in &v.plan.expired {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if run_one(target, &v.probe, available, &mut log) {
+                evicted += 1;
+            }
         }
     }
+    for (v, available) in volumes.iter().zip(free.iter_mut()) {
+        for target in &v.plan.queue {
+            if Instant::now() >= deadline
+                || !plan::keep_evicting(&v.policy, v.plan.pressure, *available)
+            {
+                break;
+            }
+            if run_one(target, &v.probe, available, &mut log) {
+                evicted += 1;
+            }
+        }
+    }
+    let mut available = free[0];
 
     let mut trimmed = 0usize;
     for (target, trim_plan) in &trims {
@@ -465,10 +538,10 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
         if !target.path.is_dir() {
             continue;
         }
-        let before = available;
+        let volume_free = || disk::space(&target.project).map(|sp| sp.available);
+        let before = volume_free().unwrap_or(0);
         let result = trim::trim(&target.path, trim_plan);
-        let after = disk::space(home).map_or(before, |sp| sp.available);
-        available = after;
+        let after = volume_free().unwrap_or(before);
         match result {
             Ok((removed, errors)) => {
                 trimmed += removed;
@@ -553,7 +626,11 @@ fn run(settings: &Settings, home: &Path, args: &Args) -> i32 {
     });
     save_proposals(&state_dir, &proposals);
     let proposed: u64 = proposals.iter().map(|p| p.allocated).sum();
-    let still_low = plan.pressure && available < policy.keep_free;
+    free[0] = available;
+    let still_low = volumes
+        .iter()
+        .zip(&free)
+        .any(|(v, f)| v.plan.pressure && *f < v.policy.keep_free);
     let record = Record {
         finished_at: state::now_secs(),
         exit_code: i32::from(still_low),
@@ -628,7 +705,11 @@ fn proposals_from(
             cut = true;
             break;
         }
-        sized.push((t.clone(), discover::allocated_bytes(&t.path)));
+        let Some(bytes) = discover::allocated_bytes_until(&t.path, Some(deadline)) else {
+            cut = true;
+            break;
+        };
+        sized.push((t.clone(), bytes));
     }
     (propose::select(sized, bloat_min, now), cut)
 }
@@ -867,9 +948,24 @@ fn fail(state_dir: &Path, error: &str, args: &Args) -> i32 {
     2
 }
 
-fn print_plan(plan: &plan::Plan, policy: &Policy, space: Space, now: SystemTime) {
+fn print_plan(volumes: &[VolumePlan], now: SystemTime, deadline: Instant) {
+    for (i, v) in volumes.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        print_volume_plan(v, now, deadline);
+    }
     println!(
-        "{} free of {} — floor {}, target {}. {}",
+        "Sizes are allocated bytes: an upper bound. Copy-on-write clones free less. \
+         \"?\" is a size the run's deadline cut."
+    );
+}
+
+fn print_volume_plan(v: &VolumePlan, now: SystemTime, deadline: Instant) {
+    let (plan, policy, space) = (&v.plan, &v.policy, v.space);
+    println!(
+        "{} — {} free of {}, floor {}, target {}. {}",
+        v.probe.display(),
         human_bytes(space.available),
         human_bytes(space.total),
         human_bytes(policy.keep_free),
@@ -883,7 +979,8 @@ fn print_plan(plan: &plan::Plan, policy: &Policy, space: Space, now: SystemTime)
     let line = |t: &Target| {
         format!(
             "{:>10}  {} (idle {})",
-            human_bytes(discover::allocated_bytes(&t.path)),
+            discover::allocated_bytes_until(&t.path, Some(deadline))
+                .map_or_else(|| "?".to_string(), human_bytes),
             t.path.display(),
             human_age(t.idle(now))
         )
@@ -916,7 +1013,6 @@ fn print_plan(plan: &plan::Plan, policy: &Policy, space: Space, now: SystemTime)
             String::new()
         }
     );
-    println!("Sizes are allocated bytes: an upper bound. Copy-on-write clones free less.");
 }
 
 fn print_trims(trims: &[(&Target, trim::TrimPlan)]) {
