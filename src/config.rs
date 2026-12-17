@@ -14,6 +14,9 @@
 //! trim_after_days = "3"    # trim superseded deps/ artifacts older than this; "0" = never
 //! bloat_min_size = "5G"    # propose unused directories this big for approval; "0" = never
 //! node_modules_idle_days = "60"  # remove node_modules of projects idle this long; "0" = never
+//! compact_images = []      # sparse bundles to compact once space inside them is freed
+//! compact_min_size = "10G" # compact when the drive would get at least this back
+//! compact_force_holders = ["rust-analyzer-proc-macro-srv"]  # holders a detach may force
 //! ```
 //!
 //! Numbers are quoted: the reader supports strings and lists only, on purpose
@@ -22,6 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::compact::DEFAULT_FORCE_HOLDERS;
 use crate::disk::Level;
 use crate::liveness::DEFAULT_WRITERS;
 use crate::toml_subset::Config;
@@ -51,6 +55,13 @@ pub struct Settings {
     /// `node_modules` of projects idle this long are removed. `None` disables
     /// it. See [`crate::node`].
     pub node_idle: Option<Duration>,
+    /// Sparse disk images compacted after space inside them is freed. Empty
+    /// disables it. See [`crate::compact`].
+    pub compact_images: Vec<PathBuf>,
+    pub compact_min: u64,
+    /// The only processes whose open files a compaction may force a detach
+    /// past.
+    pub compact_force_holders: Vec<String>,
     pub max_depth: usize,
     pub deadline: Duration,
 }
@@ -124,6 +135,12 @@ impl Settings {
             trim_after: Some(3 * DAY),
             bloat_min: Some(5 * 1024 * 1024 * 1024),
             node_idle: Some(60 * DAY),
+            compact_images: Vec::new(),
+            compact_min: 10 * 1024 * 1024 * 1024,
+            compact_force_holders: DEFAULT_FORCE_HOLDERS
+                .iter()
+                .map(|h| (*h).to_string())
+                .collect(),
             max_depth: 10,
             deadline: Duration::from_secs(240),
         }
@@ -195,6 +212,20 @@ impl Settings {
             let d = days(v, "node_modules_idle_days")?;
             s.node_idle = (!d.is_zero()).then_some(d);
         }
+        if let Some(v) = config.list(&key("compact_images")) {
+            s.compact_images = paths(v);
+        }
+        if let Some(v) = config.string(&key("compact_min_size")) {
+            let Some(Level::Bytes(b)) = Level::parse(v) else {
+                return Err(format!(
+                    "compact_min_size: cannot read {v:?} as a size like 10G"
+                ));
+            };
+            s.compact_min = b;
+        }
+        if let Some(v) = config.list(&key("compact_force_holders")) {
+            s.compact_force_holders = v;
+        }
         if let Some(v) = config.string(&key("max_depth")) {
             s.max_depth = v
                 .parse()
@@ -238,6 +269,17 @@ impl Settings {
         }
         if self.roots.is_empty() {
             return Err("roots is empty: nothing would be scanned".into());
+        }
+        for image in &self.compact_images {
+            let sparse = image
+                .extension()
+                .is_some_and(|e| e == "sparsebundle" || e == "sparseimage");
+            if !image.is_absolute() || !sparse {
+                return Err(format!(
+                    "compact_images: {} is not an absolute path to a .sparsebundle or .sparseimage",
+                    image.display()
+                ));
+            }
         }
         Ok(())
     }

@@ -14,6 +14,9 @@ use std::time::{Instant, SystemTime};
 use crate::{node, Target};
 
 /// The standard cache-directory signature (bford.info/cachedir).
+/// The file Cargo tags a build directory with.
+pub const TAG: &str = "CACHEDIR.TAG";
+
 const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 /// What Cargo writes on the tag's second line. Other tools use the same
 /// signature for their own caches, so the signature alone is not enough.
@@ -150,7 +153,7 @@ pub fn is_cargo_build_dir(dir: &Path) -> bool {
 }
 
 fn has_cargo_tag(dir: &Path) -> bool {
-    let Ok(tag) = fs::read_to_string(dir.join("CACHEDIR.TAG")) else {
+    let Ok(tag) = fs::read_to_string(dir.join(TAG)) else {
         return false;
     };
     tag.starts_with(CACHEDIR_SIGNATURE) && tag.contains(CARGO_TAG_MARK)
@@ -259,7 +262,11 @@ pub fn allocated_bytes_until(dir: &Path, deadline: Option<Instant>) -> Option<u6
         let Ok(entries) = fs::read_dir(&d) else {
             continue;
         };
-        for entry in entries.flatten() {
+        for (i, entry) in entries.flatten().enumerate() {
+            // One directory can hold tens of thousands of entries.
+            if i % 1024 == 1023 && deadline.is_some_and(|at| Instant::now() >= at) {
+                return None;
+            }
             let Ok(meta) = entry.metadata() else { continue };
             total += meta.blocks() * 512;
             if meta.is_dir() {

@@ -81,6 +81,7 @@ Without the plugin, `target-gc skill install` writes the same skill to
 | **Removes `node_modules`** | In a project whose git checkout has not changed for `node_modules_idle_days` (60), with no process in the checkout, none running from the `node_modules`, and no service or scanned config (`~/.claude.json`, Claude Desktop, Cursor) naming the project. One install brings it back. A `node_modules` under a dot-directory (editor extensions, version managers, package caches) is never touched, and removing one leaves the project's mtime where it was so its monorepo siblings stay idle |
 | **Proposes** | A directory of `bloat_min_size` (5G) or more that nothing holds and no process has its cwd in, whatever its age. It is never removed unasked: the session hook names it, and `target-gc evict <path>` or `target-gc review` removes it once a person approves, after re-checking every hold and occupancy |
 | **Removes safely** | Re-checks, takes every profile lock, renames the directory aside, releases the locks, deletes. A Cargo that starts meanwhile waits, then builds cold, never into a half-deleted directory. An interrupted delete is finished by the next run |
+| **Compacts images** | A build directory on an APFS sparse bundle frees space inside the image and nothing on the drive that holds it. For each bundle in `compact_images`, once the drive would get `compact_min_size` (10G) back, the run first detaches it, runs `hdiutil compact` and attaches it again at the same mount point. A process with a file open on the image defers it to the next run, unless every holder is in `compact_force_holders` (rust-analyzer's proc-macro server), which is detached by force. What the last compaction could not reclaim (free space scattered in part-used bands) is remembered, so an image is not detached hourly for nothing. One image went from 224 GiB on the drive to its 22 GiB of data. Off until bundles are listed: an image mounted inside a root may be another tool's |
 | **Measures** | Free space with `df` before and after every eviction. Copy-on-write clones share blocks, so allocated size overstates what a delete frees |
 | **Reports** | `~/.local/state/target-gc/last-run.json`: every eviction, refusal and held directory |
 
@@ -116,7 +117,16 @@ Checked against source on 2026-09-28:
   even under pressure, so a dev server missing from the built-in list is
   covered while it builds, and belongs in `writers` if it recreates `target/`
   straight after a delete.
-- **macOS and Linux only.**
+- **A forced detach takes files from their holder.** Only names in
+  `compact_force_holders` are forced; one that keeps writing into the image
+  loses those writes. Any other holder, including a shell sitting in the
+  image, defers the compaction.
+- **Reinstalling the binary stops the macOS job until `target-gc install`
+  runs again.** Background Task Management pins the job to the executable's
+  code hash; after `cargo install` replaces it, launchd refuses to start it
+  and `launchctl print gui/$(id -u)/dev.target-gc` shows
+  `last exit code = 78: EX_CONFIG` with nothing in `scheduled.log`.
+- **macOS and Linux only.** Image compaction is macOS only.
 
 ## License
 

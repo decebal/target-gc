@@ -12,13 +12,15 @@
 //! A Cargo that starts during step 3 waits on the lock, then finds no build
 //! directory and creates a fresh one — a cold build, never a half-deleted
 //! one. A run killed during step 4 leaves a `.target-gc-trash.*` directory
-//! that the next run finds and finishes.
+//! that the next run finds and finishes. The delete removes `CACHEDIR.TAG`
+//! last, so an interrupted one still leaves a directory the next run
+//! recognises; a tag deleted first stranded 7.5 G that no run would touch.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::discover::{is_cargo_build_dir, last_activity, TRASH_PREFIX};
+use crate::discover::{is_cargo_build_dir, last_activity, TAG, TRASH_PREFIX};
 use crate::liveness::{hold_locks, owner, Evidence};
 use crate::Target;
 
@@ -68,7 +70,7 @@ pub fn evict(target: &Target, evidence: &[Evidence], writers: &[String]) -> Resu
     drop(locks);
     renamed.map_err(|e| Refusal::Failed(format!("rename aside failed: {e}")))?;
 
-    fs::remove_dir_all(&trash).map_err(|e| {
+    remove_tag_last(&trash).map_err(|e| {
         Refusal::Failed(format!(
             "renamed to {} but the delete failed ({e}); the next run finishes it",
             trash.display()
@@ -87,7 +89,26 @@ pub fn remove_trash(trash: &Path) -> Result<(), String> {
             trash.display()
         ));
     }
-    fs::remove_dir_all(trash).map_err(|e| format!("{}: {e}", trash.display()))
+    remove_tag_last(trash).map_err(|e| format!("{}: {e}", trash.display()))
+}
+
+/// Delete a build directory, its `CACHEDIR.TAG` after everything else.
+fn remove_tag_last(dir: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("not a directory"));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == TAG {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir_all(dir)
 }
 
 fn trash_path(path: &Path) -> PathBuf {
