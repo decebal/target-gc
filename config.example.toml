@@ -8,7 +8,8 @@
 # Where to look for Cargo build directories. Dot-directories are scanned
 # (agent worktrees and tool checkouts often live in them). The default is home,
 # /tmp and $TMPDIR, each resolved to its real path; setting roots replaces all
-# three.
+# three. Roots are walked in the order listed, so put a folder that holds most
+# build directories (a worktree root) before "~"; the walk of "~" skips it.
 # roots = ["~"]
 
 # Never descended into.

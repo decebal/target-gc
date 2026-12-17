@@ -24,7 +24,8 @@ If `target-gc` is not installed: `cargo install target-gc` (or
    ```
 
    Every line is a Cargo build directory (identified by the `CACHEDIR.TAG`
-   Cargo writes, never by name) with either its idle time or the reason it is
+   Cargo writes, or Cargo's `.rustc_info.json` beside a locked profile
+   directory, never by name) with either its idle time or the reason it is
    held: `build running (lock held: …)`, `in use by pid N (cmd)` (a build writer such as `dx` or `bacon` working in the
    project, or a process running a binary from the build directory),
    `binary referenced by <file>`, or `under protected path …`.
@@ -98,7 +99,7 @@ the user's call, and a killed cold build costs more than the space it frees.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `roots` | home, `/tmp`, `$TMPDIR` | Where to look, each resolved to its real path; setting it replaces all three |
+| `roots` | home, `/tmp`, `$TMPDIR` | Where to look, each resolved to its real path and walked in the order listed; setting it replaces all three. List a busy folder before `~` so the walk's deadline cannot cut it |
 | `skip` | `~/Library`, `~/Pictures`, `~/Music`, `~/Movies`, `~/OrbStack` | Never descended into |
 | `keep_free` / `target_free` | `"10%"` / `"20%"` | Pressure starts below the first, continues to the second |
 | `min_idle_days` | `"2"` | Nothing built more recently is evicted while a process sits in the project (minimum 1) |
