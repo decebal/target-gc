@@ -270,6 +270,9 @@ impl Settings {
         if self.roots.is_empty() {
             return Err("roots is empty: nothing would be scanned".into());
         }
+        if !self.compact_images.is_empty() && !cfg!(target_os = "macos") {
+            return Err("compact_images: sparse bundles and hdiutil are macOS only".into());
+        }
         for image in &self.compact_images {
             let sparse = image
                 .extension()
