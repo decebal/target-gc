@@ -117,6 +117,12 @@ Checked against source on 2026-09-28:
   even under pressure, so a dev server missing from the built-in list is
   covered while it builds, and belongs in `writers` if it recreates `target/`
   straight after a delete.
+- **The scheduled job cannot size a bundle on an external drive.** macOS
+  privacy protection refuses a launchd job a read of a removable volume while
+  `df` and every `hdiutil` step still work, so the job counts how far the
+  image's volume fell below its peak since the last compaction instead. That
+  misses space written and freed between two runs; `target-gc compact` from a
+  terminal sizes the bundle itself.
 - **A forced detach takes files from their holder.** Only names in
   `compact_force_holders` are forced; one that keeps writing into the image
   loses those writes. Any other holder, including a shell sitting in the
