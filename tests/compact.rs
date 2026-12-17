@@ -393,3 +393,14 @@ mod images {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn without_a_read_of_the_bundle_the_drop_below_the_peak_is_what_is_due() {
+    use target_gc::compact::estimate;
+    let g = 1u64 << 30;
+    // Bundle readable: its size past what the image uses and the residue.
+    assert_eq!(estimate(Some(60 * g), 22 * g, 4 * g, 0), 34 * g);
+    // Refused by privacy protection: how far the volume fell below its peak.
+    assert_eq!(estimate(None, 22 * g, 4 * g, 52 * g), 30 * g);
+    assert_eq!(estimate(None, 22 * g, 0, 22 * g), 0);
+}

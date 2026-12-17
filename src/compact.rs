@@ -300,11 +300,14 @@ pub fn holders(mount: &Path) -> Option<Vec<Holder>> {
     )
 }
 
-/// `compact.json`: what each image's last compaction could not reclaim, and
-/// the images this tool detached and has not yet seen attached again.
+/// `compact.json`: what each image's last compaction could not reclaim, the
+/// most each image held since then, and the images this tool detached and has
+/// not yet seen attached again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub residue: BTreeMap<PathBuf, u64>,
+    /// The most the image's volume held since its last compaction.
+    pub peak: BTreeMap<PathBuf, u64>,
     /// Image → the mount point to attach it at.
     pub detached: BTreeMap<PathBuf, PathBuf>,
 }
@@ -323,6 +326,10 @@ impl State {
                 .into_iter()
                 .filter_map(|(k, n)| Some((PathBuf::from(k), n.as_u64()?)))
                 .collect(),
+            peak: map("peak")
+                .into_iter()
+                .filter_map(|(k, n)| Some((PathBuf::from(k), n.as_u64()?)))
+                .collect(),
             detached: map("detached")
                 .into_iter()
                 .filter_map(|(k, m)| Some((PathBuf::from(k), PathBuf::from(m.as_str()?))))
@@ -333,7 +340,11 @@ impl State {
     /// Written before every detach, so a run killed while the image is
     /// detached still tells the next run where to attach it.
     pub fn save(&self, state_dir: &Path) -> std::io::Result<()> {
-        let value = json!({ "residue": self.residue, "detached": self.detached });
+        let value = json!({
+            "residue": self.residue,
+            "peak": self.peak,
+            "detached": self.detached,
+        });
         let tmp = state_dir.join(format!("{STATE_FILE}.tmp"));
         fs::write(&tmp, value.to_string())?;
         fs::rename(&tmp, state_dir.join(STATE_FILE))
@@ -357,15 +368,22 @@ pub fn footprint(image: &Path, deadline: Instant) -> Option<u64> {
     Some(kib * 1024)
 }
 
-/// What a compaction of this image would return now, past the residue.
-fn estimate(image: &Path, mount: &Path, residue: u64, deadline: Instant) -> Option<u64> {
-    let allocated = footprint(image, deadline)?;
-    let space = disk::space(mount)?;
-    Some(reclaimable(
-        allocated,
-        space.total.saturating_sub(space.available),
-        residue,
-    ))
+/// What the volume inside the image holds.
+fn used(mount: &Path) -> Option<u64> {
+    disk::space(mount).map(|s| s.total.saturating_sub(s.available))
+}
+
+/// What a compaction would return now. From the bundle's size past the
+/// residue when it can be read; otherwise from how far the volume fell below
+/// its peak. macOS privacy protection refuses a launchd job a read of a
+/// removable drive (`du`: "Operation not permitted") while it still allows
+/// `df` and every `hdiutil` step. The peak misses space written and freed
+/// between two runs, so it can only under-count.
+pub fn estimate(footprint: Option<u64>, used: u64, residue: u64, peak: u64) -> u64 {
+    match footprint {
+        Some(allocated) => reclaimable(allocated, used, residue),
+        None => peak.saturating_sub(used),
+    }
 }
 
 pub struct Options<'a> {
@@ -445,9 +463,12 @@ fn one(image: &Path, list: &[Attached], state: &mut State, opts: &Options) -> Ou
         return Outcome::Deferred("attached without a mounted volume".into());
     };
     let left = state.residue.get(image).copied().unwrap_or(0);
-    let Some(est) = estimate(image, &mount, left, opts.deadline) else {
-        return Outcome::Deferred("could not size the bundle or read the volume".into());
+    let Some(now_used) = used(&mount) else {
+        return Outcome::Deferred(format!("could not read the volume at {}", mount.display()));
     };
+    let peak = state.peak.get(image).copied().unwrap_or(0).max(now_used);
+    state.peak.insert(image.to_path_buf(), peak);
+    let est = estimate(footprint(image, opts.deadline), now_used, left, peak);
     if est < opts.min {
         return Outcome::NotDue { estimate: est };
     }
@@ -482,8 +503,12 @@ fn one(image: &Path, list: &[Attached], state: &mut State, opts: &Options) -> Ou
     let outcome = match result {
         Ok(done) => {
             let host_after = disk::space(host).map_or(host_before, |s| s.available);
-            if let Some(after) = estimate(image, &mount, 0, Instant::now() + ESTIMATE_TIMEOUT) {
-                state.residue.insert(image.to_path_buf(), after);
+            let after_used = used(&mount).unwrap_or(now_used);
+            state.peak.insert(image.to_path_buf(), after_used);
+            if let Some(allocated) = footprint(image, Instant::now() + ESTIMATE_TIMEOUT) {
+                state
+                    .residue
+                    .insert(image.to_path_buf(), reclaimable(allocated, after_used, 0));
             }
             Outcome::Compacted {
                 forced: done.forced,
@@ -497,6 +522,7 @@ fn one(image: &Path, list: &[Attached], state: &mut State, opts: &Options) -> Ou
         Err(Cycle::CompactFailed(why)) => {
             // Back off: not due again until compact_min_size more is freed.
             state.residue.insert(image.to_path_buf(), est + left);
+            state.peak.insert(image.to_path_buf(), now_used);
             Outcome::Failed(why)
         }
         Err(Cycle::Detached(why)) => return Outcome::Failed(why),
