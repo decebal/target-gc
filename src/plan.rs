@@ -18,6 +18,7 @@
 //! session in the project may be running its binaries between builds, so an
 //! occupied directory keeps `min_idle`.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::{Hold, Target};
@@ -86,6 +87,42 @@ pub fn plan(candidates: Vec<Candidate>, policy: &Policy, available: u64, now: Sy
     out.expired.sort_by_key(|t| t.last_activity);
     out.queue.sort_by_key(|t| t.last_activity);
     out
+}
+
+/// Candidates on one volume, with a path on it to read free space from.
+#[derive(Debug)]
+pub struct VolumeGroup {
+    pub dev: Option<u64>,
+    pub probe: PathBuf,
+    pub candidates: Vec<Candidate>,
+}
+
+/// Group candidates by the volume they sit on, the home volume first even
+/// when it holds none. Evicting a directory frees space only on its own
+/// volume, so each group is planned against its own free space.
+pub fn by_volume(
+    candidates: Vec<Candidate>,
+    home: &Path,
+    dev_of: &dyn Fn(&Path) -> Option<u64>,
+) -> Vec<VolumeGroup> {
+    let mut groups = vec![VolumeGroup {
+        dev: dev_of(home),
+        probe: home.to_path_buf(),
+        candidates: Vec::new(),
+    }];
+    for c in candidates {
+        let dev = dev_of(&c.target.path);
+        if let Some(group) = groups.iter_mut().find(|g| g.dev == dev) {
+            group.candidates.push(c);
+        } else {
+            groups.push(VolumeGroup {
+                dev,
+                probe: c.target.project.clone(),
+                candidates: vec![c],
+            });
+        }
+    }
+    groups
 }
 
 /// Whether the executor should take the next queued directory.

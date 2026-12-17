@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use target_gc::plan::{keep_evicting, plan, Candidate, Policy};
+use target_gc::plan::{by_volume, keep_evicting, plan, Candidate, Policy};
 use target_gc::{Hold, Target};
 
 const HOUR: Duration = Duration::from_secs(3_600);
@@ -186,4 +186,42 @@ fn pressure_has_hysteresis() {
         !keep_evicting(&pol, false, 40 * GIB),
         "evicting without pressure"
     );
+}
+
+/// Evicting a directory frees space only on its own volume. Grouping keeps
+/// the home volume first, even with nothing on it, and probes another volume
+/// through a project on it.
+#[test]
+fn candidates_are_grouped_by_the_volume_they_sit_on() {
+    let dev_of = |p: &std::path::Path| {
+        Some(if p.to_string_lossy().contains("/ext-") {
+            2
+        } else {
+            1
+        })
+    };
+    let groups = by_volume(
+        vec![cand("ext-a", 3, None), cand("ext-b", 9, None)],
+        std::path::Path::new("/home"),
+        &dev_of,
+    );
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].dev, Some(1));
+    assert!(groups[0].candidates.is_empty());
+    assert_eq!(groups[1].dev, Some(2));
+    assert_eq!(groups[1].probe, PathBuf::from("/p/ext-a"));
+    assert_eq!(groups[1].candidates.len(), 2);
+
+    // The home volume has room; the other volume is full. Only the full
+    // volume's plan is under pressure.
+    let home = plan(Vec::new(), &policy(), 500 * GIB, now());
+    let full = plan(
+        groups.into_iter().nth(1).expect("ext").candidates,
+        &policy(),
+        10 * GIB,
+        now(),
+    );
+    assert!(!home.pressure);
+    assert!(full.pressure);
+    assert_eq!(names(&full.queue), vec!["ext-b", "ext-a"]);
 }

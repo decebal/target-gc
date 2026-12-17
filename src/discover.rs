@@ -241,10 +241,21 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 /// because copy-on-write clones share blocks. Shown for orientation only; an
 /// eviction measures the real number with `df`.
 pub fn allocated_bytes(dir: &Path) -> u64 {
+    allocated_bytes_until(dir, None).unwrap_or(0)
+}
+
+/// [`allocated_bytes`], or `None` once `deadline` passes. A build directory
+/// holds tens of thousands of files, so sizing a hundred of them takes minutes;
+/// a caller with a deadline must not spend it on a number shown for
+/// orientation.
+pub fn allocated_bytes_until(dir: &Path, deadline: Option<Instant>) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return None;
+        }
         let Ok(entries) = fs::read_dir(&d) else {
             continue;
         };
@@ -256,5 +267,5 @@ pub fn allocated_bytes(dir: &Path) -> u64 {
             }
         }
     }
-    total
+    Some(total)
 }

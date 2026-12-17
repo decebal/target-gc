@@ -101,7 +101,7 @@ the user's call, and a killed cold build costs more than the space it frees.
 |---|---|---|
 | `roots` | home, `/tmp`, `$TMPDIR` | Where to look, each resolved to its real path and walked in the order listed; setting it replaces all three. List a busy folder before `~` so the walk's deadline cannot cut it |
 | `skip` | `~/Library`, `~/Pictures`, `~/Music`, `~/Movies`, `~/OrbStack` | Never descended into |
-| `keep_free` / `target_free` | `"10%"` / `"20%"` | Pressure starts below the first, continues to the second |
+| `keep_free` / `target_free` | `"10%"` / `"20%"` | Pressure starts below the first, continues to the second; each volume is measured on its own, so a full external drive is relieved from its own directories |
 | `min_idle_days` | `"2"` | Nothing built more recently is evicted while a process sits in the project (minimum 1) |
 | `pressure_min_idle_hours` | `"1"` | Under pressure, the floor for a project no process sits in (minimum 1, at most `min_idle_days`) |
 | `max_idle_days` | `"30"` | Evicted past this whatever the free space; `"0"` = only under pressure |

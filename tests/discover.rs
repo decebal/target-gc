@@ -10,7 +10,9 @@ use std::fs;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::{backdate, backdate_tree, cargo_target, scratch, DAY};
-use target_gc::discover::{find, is_cargo_build_dir, last_activity, profile_dirs, Walk};
+use target_gc::discover::{
+    allocated_bytes_until, find, is_cargo_build_dir, last_activity, profile_dirs, Walk,
+};
 
 fn walk_all(root: &std::path::Path) -> target_gc::discover::Found {
     find(&Walk {
@@ -170,5 +172,18 @@ fn a_nested_root_is_walked_once() {
     });
     let paths: Vec<_> = found.targets.iter().map(|t| t.path.clone()).collect();
     assert_eq!(paths, vec![target]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Sizing a build directory walks every file in it; a run's deadline must cut
+/// it rather than wait for a number shown for orientation.
+#[test]
+fn sizing_stops_at_the_deadline() {
+    let root = scratch("sizing-deadline");
+    let target = cargo_target(&root.join("target"));
+    assert!(
+        allocated_bytes_until(&target, Some(Instant::now() + Duration::from_secs(30))).is_some()
+    );
+    assert_eq!(allocated_bytes_until(&target, Some(Instant::now())), None);
     let _ = fs::remove_dir_all(&root);
 }
