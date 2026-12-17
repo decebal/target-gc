@@ -5,14 +5,11 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
 
 use common::scratch;
 use target_gc::compact::{
-    self, decide, parse_holders, parse_info, reclaimable, reclaimed_line, Detach, Holder, Outcome,
+    decide, parse_holders, parse_info, reclaimable, reclaimed_line, Detach, Holder,
 };
 use target_gc::config::Settings;
 use target_gc::toml_subset::Config;
@@ -119,15 +116,20 @@ fn compaction_is_off_until_images_are_named() {
     assert!(s.compact_images.is_empty());
     assert_eq!(s.compact_force_holders, ["rust-analyzer-proc-macro-srv"]);
 
-    let s = settings(
+    let named = settings(
         "compact_images = [\"/Volumes/Example Drive/build.sparsebundle\"]\ncompact_min_size = \"2G\"",
-    )
-    .expect("parse");
-    assert_eq!(
-        s.compact_images,
-        [PathBuf::from("/Volumes/Example Drive/build.sparsebundle")]
     );
-    assert_eq!(s.compact_min, 2 << 30);
+    if cfg!(target_os = "macos") {
+        let s = named.expect("parse");
+        assert_eq!(
+            s.compact_images,
+            [PathBuf::from("/Volumes/Example Drive/build.sparsebundle")]
+        );
+        assert_eq!(s.compact_min, 2 << 30);
+    } else {
+        let err = named.unwrap_err();
+        assert!(err.contains("macOS"), "{err}");
+    }
 
     for bad in [
         "\"/Volumes/Example Drive/build.dmg\"",
@@ -139,236 +141,255 @@ fn compaction_is_off_until_images_are_named() {
     assert!(settings("compact_min_size = \"lots\"").is_err());
 }
 
-/// A real sparse bundle in a scratch directory, attached at its own mount
-/// point and detached when dropped.
-struct Image {
-    root: PathBuf,
-    bundle: PathBuf,
-    mount: PathBuf,
-    // One image at a time, as the tool works: `hdiutil info` can fail while
-    // diskimages-helper compacts another image.
-    _one_at_a_time: MutexGuard<'static, ()>,
-}
+/// Real disk images: `hdiutil`, `taskpolicy` and sparse bundles are macOS
+/// only.
+#[cfg(target_os = "macos")]
+mod images {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
 
-static IMAGES: Mutex<()> = Mutex::new(());
+    use crate::common::scratch;
+    use target_gc::compact::{self, Outcome};
 
-impl Image {
-    fn new(name: &str) -> Image {
-        let guard = IMAGES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = scratch(name);
-        let bundle = root.join("t.sparsebundle");
-        let mount = root.join("mnt");
-        fs::create_dir_all(&mount).expect("mkdir mount");
-        hdiutil(
-            &[
-                "create",
-                "-quiet",
-                "-size",
-                "512m",
-                "-type",
-                "SPARSEBUNDLE",
-                "-fs",
-                "APFS",
-                "-volname",
-                "tgc-test",
-            ],
-            &bundle,
-        );
+    /// A real sparse bundle in a scratch directory, attached at its own mount
+    /// point and detached when dropped.
+    struct Image {
+        root: PathBuf,
+        bundle: PathBuf,
+        mount: PathBuf,
+        // One image at a time, as the tool works: `hdiutil info` can fail while
+        // diskimages-helper compacts another image.
+        _one_at_a_time: MutexGuard<'static, ()>,
+    }
+
+    static IMAGES: Mutex<()> = Mutex::new(());
+
+    impl Image {
+        fn new(name: &str) -> Image {
+            let guard = IMAGES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let root = scratch(name);
+            let bundle = root.join("t.sparsebundle");
+            let mount = root.join("mnt");
+            fs::create_dir_all(&mount).expect("mkdir mount");
+            hdiutil(
+                &[
+                    "create",
+                    "-quiet",
+                    "-size",
+                    "512m",
+                    "-type",
+                    "SPARSEBUNDLE",
+                    "-fs",
+                    "APFS",
+                    "-volname",
+                    "tgc-test",
+                ],
+                &bundle,
+            );
+            let ok = Command::new("/usr/bin/hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .arg(&mount)
+                .arg(&bundle)
+                .status()
+                .expect("attach");
+            assert!(ok.success());
+            Image {
+                root,
+                bundle,
+                mount,
+                _one_at_a_time: guard,
+            }
+        }
+
+        /// Write `mib` MiB, keep one small file, delete the rest.
+        fn churn(&self, mib: usize) {
+            fs::write(self.mount.join("keep"), b"kept").expect("keep");
+            let blob = self.mount.join("blob");
+            fs::write(&blob, vec![7u8; mib << 20]).expect("blob");
+            let _ = Command::new("/bin/sync").status();
+            fs::remove_file(blob).expect("rm blob");
+            let _ = Command::new("/bin/sync").status();
+        }
+
+        fn mounted_here(&self) -> bool {
+            compact::attached().is_some_and(|list| {
+                list.iter().any(|a| {
+                    a.image == self.bundle && a.mount.as_deref() == Some(self.mount.as_path())
+                })
+            })
+        }
+
+        fn options<'a>(
+            &'a self,
+            images: &'a [PathBuf],
+            force: &'a [String],
+        ) -> compact::Options<'a> {
+            compact::Options {
+                images,
+                min: 1 << 20,
+                force_holders: force,
+                state_dir: &self.root,
+                deadline: Instant::now() + Duration::from_secs(200),
+                dry_run: false,
+            }
+        }
+    }
+
+    impl Drop for Image {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.mount)
+                .status();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn hdiutil(args: &[&str], path: &Path) {
         let ok = Command::new("/usr/bin/hdiutil")
-            .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
-            .arg(&mount)
-            .arg(&bundle)
+            .args(args)
+            .arg(path)
             .status()
-            .expect("attach");
-        assert!(ok.success());
-        Image {
-            root,
-            bundle,
-            mount,
-            _one_at_a_time: guard,
-        }
+            .expect("hdiutil");
+        assert!(ok.success(), "hdiutil {args:?}");
     }
 
-    /// Write `mib` MiB, keep one small file, delete the rest.
-    fn churn(&self, mib: usize) {
-        fs::write(self.mount.join("keep"), b"kept").expect("keep");
-        let blob = self.mount.join("blob");
-        fs::write(&blob, vec![7u8; mib << 20]).expect("blob");
-        let _ = Command::new("/bin/sync").status();
-        fs::remove_file(blob).expect("rm blob");
-        let _ = Command::new("/bin/sync").status();
+    fn allocated(path: &Path) -> u64 {
+        target_gc::discover::allocated_bytes_until(path, None).expect("size")
     }
 
-    fn mounted_here(&self) -> bool {
-        compact::attached().is_some_and(|list| {
-            list.iter()
-                .any(|a| a.image == self.bundle && a.mount.as_deref() == Some(self.mount.as_path()))
-        })
+    /// A process sitting in the image, the way a shell or a build would.
+    fn sitter(dir: &Path) -> Child {
+        Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(dir)
+            .spawn()
+            .expect("spawn sleep")
     }
 
-    fn options<'a>(&'a self, images: &'a [PathBuf], force: &'a [String]) -> compact::Options<'a> {
-        compact::Options {
-            images,
-            min: 1 << 20,
-            force_holders: force,
-            state_dir: &self.root,
-            deadline: Instant::now() + Duration::from_secs(200),
+    #[test]
+    fn a_freed_image_is_compacted_and_attached_again_where_it_was() {
+        let img = Image::new("compact-real");
+        img.churn(200);
+        let before = allocated(&img.bundle);
+        let images = [img.bundle.clone()];
+        let force: Vec<String> = Vec::new();
+
+        let out = compact::run(&img.options(&images, &force));
+        assert!(
+            matches!(&out[0].1, Outcome::Compacted { forced, .. } if forced.is_empty()),
+            "{out:?}"
+        );
+        assert!(img.mounted_here());
+        assert_eq!(fs::read(img.mount.join("keep")).expect("kept"), b"kept");
+        let after = allocated(&img.bundle);
+        assert!(after + (150 << 20) < before, "{before} -> {after}");
+
+        // The residue is recorded, so the same image is not due again.
+        let again = compact::run(&img.options(&images, &force));
+        assert!(matches!(again[0].1, Outcome::NotDue { .. }), "{again:?}");
+    }
+
+    #[test]
+    fn a_process_on_the_image_defers_it_unless_the_config_allows_forcing() {
+        let img = Image::new("compact-held");
+        img.churn(64);
+        let images = [img.bundle.clone()];
+        let mut child = sitter(&img.mount);
+
+        let none: Vec<String> = Vec::new();
+        let out = compact::run(&img.options(&images, &none));
+        let Outcome::Deferred(why) = &out[0].1 else {
+            panic!("{out:?}");
+        };
+        assert!(
+            why.contains(&format!("pid {} (sleep)", child.id())),
+            "{why}"
+        );
+        assert!(img.mounted_here());
+
+        let sleep = vec!["sleep".to_string()];
+        let out = compact::run(&img.options(&images, &sleep));
+        assert!(
+            matches!(&out[0].1, Outcome::Compacted { forced, .. } if forced.iter().any(|h| h.pid == child.id())),
+            "{out:?}"
+        );
+        assert!(img.mounted_here());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_dry_run_reports_without_detaching() {
+        let img = Image::new("compact-dry");
+        img.churn(64);
+        let images = [img.bundle.clone()];
+        let force: Vec<String> = Vec::new();
+        let before = allocated(&img.bundle);
+        let mut opts = img.options(&images, &force);
+        opts.dry_run = true;
+        let out = compact::run(&opts);
+        assert!(matches!(out[0].1, Outcome::Due { .. }), "{out:?}");
+        assert_eq!(allocated(&img.bundle), before);
+        assert!(img.mounted_here());
+    }
+
+    #[test]
+    fn an_image_that_is_not_attached_is_deferred() {
+        let root = scratch("compact-absent");
+        let images = [root.join("gone.sparsebundle")];
+        let force: Vec<String> = Vec::new();
+        let out = compact::run(&compact::Options {
+            images: &images,
+            min: 1,
+            force_holders: &force,
+            state_dir: &root,
+            deadline: Instant::now() + Duration::from_secs(30),
             dry_run: false,
-        }
+        });
+        assert_eq!(out[0].1, Outcome::Deferred("not attached".into()));
+        let _ = fs::remove_dir_all(&root);
     }
-}
 
-impl Drop for Image {
-    fn drop(&mut self) {
-        let _ = Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-quiet", "-force"])
-            .arg(&self.mount)
-            .status();
-        let _ = fs::remove_dir_all(&self.root);
+    #[test]
+    fn an_image_a_killed_run_left_detached_is_attached_again_by_the_next() {
+        let img = Image::new("compact-left");
+        fs::write(img.mount.join("keep"), b"kept").expect("keep");
+        let mut state = compact::State::default();
+        state.detached.insert(img.bundle.clone(), img.mount.clone());
+        state.save(&img.root).expect("save state");
+        hdiutil(&["detach", "-quiet"], &img.mount);
+        assert!(!img.mounted_here());
+
+        let images = [img.bundle.clone()];
+        let force: Vec<String> = Vec::new();
+        let mut opts = img.options(&images, &force);
+        opts.min = u64::MAX;
+        let out = compact::run(&opts);
+        assert!(
+            matches!(&out[0].1, Outcome::Reattached { mount, hidden } if *mount == img.mount && hidden.is_empty()),
+            "{out:?}"
+        );
+        assert!(img.mounted_here());
+        assert_eq!(fs::read(img.mount.join("keep")).expect("kept"), b"kept");
+        assert!(compact::State::load(&img.root).detached.is_empty());
     }
-}
 
-fn hdiutil(args: &[&str], path: &Path) {
-    let ok = Command::new("/usr/bin/hdiutil")
-        .args(args)
-        .arg(path)
-        .status()
-        .expect("hdiutil");
-    assert!(ok.success(), "hdiutil {args:?}");
-}
-
-fn allocated(path: &Path) -> u64 {
-    target_gc::discover::allocated_bytes_until(path, None).expect("size")
-}
-
-/// A process sitting in the image, the way a shell or a build would.
-fn sitter(dir: &Path) -> Child {
-    Command::new("/bin/sleep")
-        .arg("60")
-        .current_dir(dir)
-        .spawn()
-        .expect("spawn sleep")
-}
-
-#[test]
-fn a_freed_image_is_compacted_and_attached_again_where_it_was() {
-    let img = Image::new("compact-real");
-    img.churn(200);
-    let before = allocated(&img.bundle);
-    let images = [img.bundle.clone()];
-    let force: Vec<String> = Vec::new();
-
-    let out = compact::run(&img.options(&images, &force));
-    assert!(
-        matches!(&out[0].1, Outcome::Compacted { forced, .. } if forced.is_empty()),
-        "{out:?}"
-    );
-    assert!(img.mounted_here());
-    assert_eq!(fs::read(img.mount.join("keep")).expect("kept"), b"kept");
-    let after = allocated(&img.bundle);
-    assert!(after + (150 << 20) < before, "{before} -> {after}");
-
-    // The residue is recorded, so the same image is not due again.
-    let again = compact::run(&img.options(&images, &force));
-    assert!(matches!(again[0].1, Outcome::NotDue { .. }), "{again:?}");
-}
-
-#[test]
-fn a_process_on_the_image_defers_it_unless_the_config_allows_forcing() {
-    let img = Image::new("compact-held");
-    img.churn(64);
-    let images = [img.bundle.clone()];
-    let mut child = sitter(&img.mount);
-
-    let none: Vec<String> = Vec::new();
-    let out = compact::run(&img.options(&images, &none));
-    let Outcome::Deferred(why) = &out[0].1 else {
-        panic!("{out:?}");
-    };
-    assert!(
-        why.contains(&format!("pid {} (sleep)", child.id())),
-        "{why}"
-    );
-    assert!(img.mounted_here());
-
-    let sleep = vec!["sleep".to_string()];
-    let out = compact::run(&img.options(&images, &sleep));
-    assert!(
-        matches!(&out[0].1, Outcome::Compacted { forced, .. } if forced.iter().any(|h| h.pid == child.id())),
-        "{out:?}"
-    );
-    assert!(img.mounted_here());
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[test]
-fn a_dry_run_reports_without_detaching() {
-    let img = Image::new("compact-dry");
-    img.churn(64);
-    let images = [img.bundle.clone()];
-    let force: Vec<String> = Vec::new();
-    let before = allocated(&img.bundle);
-    let mut opts = img.options(&images, &force);
-    opts.dry_run = true;
-    let out = compact::run(&opts);
-    assert!(matches!(out[0].1, Outcome::Due { .. }), "{out:?}");
-    assert_eq!(allocated(&img.bundle), before);
-    assert!(img.mounted_here());
-}
-
-#[test]
-fn an_image_that_is_not_attached_is_deferred() {
-    let root = scratch("compact-absent");
-    let images = [root.join("gone.sparsebundle")];
-    let force: Vec<String> = Vec::new();
-    let out = compact::run(&compact::Options {
-        images: &images,
-        min: 1,
-        force_holders: &force,
-        state_dir: &root,
-        deadline: Instant::now() + Duration::from_secs(30),
-        dry_run: false,
-    });
-    assert_eq!(out[0].1, Outcome::Deferred("not attached".into()));
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn an_image_a_killed_run_left_detached_is_attached_again_by_the_next() {
-    let img = Image::new("compact-left");
-    fs::write(img.mount.join("keep"), b"kept").expect("keep");
-    let mut state = compact::State::default();
-    state.detached.insert(img.bundle.clone(), img.mount.clone());
-    state.save(&img.root).expect("save state");
-    hdiutil(&["detach", "-quiet"], &img.mount);
-    assert!(!img.mounted_here());
-
-    let images = [img.bundle.clone()];
-    let force: Vec<String> = Vec::new();
-    let mut opts = img.options(&images, &force);
-    opts.min = u64::MAX;
-    let out = compact::run(&opts);
-    assert!(
-        matches!(&out[0].1, Outcome::Reattached { mount, hidden } if *mount == img.mount && hidden.is_empty()),
-        "{out:?}"
-    );
-    assert!(img.mounted_here());
-    assert_eq!(fs::read(img.mount.join("keep")).expect("kept"), b"kept");
-    assert!(compact::State::load(&img.root).detached.is_empty());
-}
-
-#[test]
-fn a_bundle_is_measured_on_its_drive_and_never_past_the_deadline() {
-    let root = scratch("compact-footprint");
-    let bundle = root.join("b.sparsebundle");
-    fs::create_dir_all(bundle.join("bands")).expect("mkdir");
-    fs::write(bundle.join("bands/0"), vec![1u8; 3 << 20]).expect("band");
-    let later = Instant::now() + Duration::from_secs(30);
-    let size = compact::footprint(&bundle, later).expect("sized");
-    assert!((3 << 20..4 << 20).contains(&size), "{size}");
-    assert_eq!(compact::footprint(&bundle, Instant::now()), None);
-    let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn a_bundle_is_measured_on_its_drive_and_never_past_the_deadline() {
+        let root = scratch("compact-footprint");
+        let bundle = root.join("b.sparsebundle");
+        fs::create_dir_all(bundle.join("bands")).expect("mkdir");
+        fs::write(bundle.join("bands/0"), vec![1u8; 3 << 20]).expect("band");
+        let later = Instant::now() + Duration::from_secs(30);
+        let size = compact::footprint(&bundle, later).expect("sized");
+        assert!((3 << 20..4 << 20).contains(&size), "{size}");
+        assert_eq!(compact::footprint(&bundle, Instant::now()), None);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
