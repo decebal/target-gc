@@ -14,9 +14,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
-use crate::discover::{allocated_bytes, profile_dirs};
+use crate::delete::{self, Removed};
+use crate::discover::{allocated_bytes_until, deps_dirs, is_real_dir, reached_without_links};
 use crate::liveness::hold_locks;
 
 /// All files in one `deps/` directory that share a stem and a hash.
@@ -96,26 +97,43 @@ pub fn superseded(artifacts: Vec<Artifact>, cutoff: SystemTime) -> Vec<Artifact>
 }
 
 /// What a trim of one build directory would remove.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TrimPlan {
     pub artifacts: Vec<Artifact>,
     /// Allocated bytes: an upper bound, for the same copy-on-write reason as
-    /// [`allocated_bytes`].
+    /// [`crate::discover::allocated_bytes`].
     pub allocated: u64,
 }
 
 /// Plan a trim of every profile's `deps/` in `target`, leaving out any
 /// artifact with a path `keep` claims (a running executable, a file a service
-/// names).
-pub fn plan(target: &Path, cutoff: SystemTime, keep: &dyn Fn(&Path) -> bool) -> TrimPlan {
+/// names). Planning stops at `until`; what it did not reach waits for the
+/// next run.
+pub fn plan(
+    target: &Path,
+    cutoff: SystemTime,
+    keep: &dyn Fn(&Path) -> bool,
+    until: Instant,
+) -> TrimPlan {
     let mut out = TrimPlan::default();
-    for profile in profile_dirs(target) {
-        let entries = read_entries(&profile.join("deps"));
+    for deps in deps_dirs(target) {
+        let entries = read_entries(&deps, until);
         for a in superseded(artifacts(&entries), cutoff) {
+            if Instant::now() >= until {
+                return out;
+            }
             if a.paths.iter().any(|p| keep(p)) {
                 continue;
             }
-            out.allocated += a.paths.iter().map(|p| allocated_bytes_of(p)).sum::<u64>();
+            let Some(size) = a
+                .paths
+                .iter()
+                .map(|p| allocated_bytes_of(p, until))
+                .sum::<Option<u64>>()
+            else {
+                return out;
+            };
+            out.allocated += size;
             out.artifacts.push(a);
         }
     }
@@ -124,21 +142,29 @@ pub fn plan(target: &Path, cutoff: SystemTime, keep: &dyn Fn(&Path) -> bool) -> 
 
 /// Remove what `plan` named, holding every Cargo lock in `target` throughout.
 /// `Err` names the lock a build holds; nothing is removed then. Returns the
-/// number of artifacts removed and the paths that could not be.
-pub fn trim(target: &Path, plan: &TrimPlan) -> Result<(usize, Vec<String>), PathBuf> {
+/// number of artifacts removed and the paths that could not be. A path
+/// reached through a symlink (a directory on the way swapped for one since the
+/// plan) is left and reported. Deleting stops at `until`;
+/// the artifacts left are planned again by the next run.
+pub fn trim(
+    target: &Path,
+    plan: &TrimPlan,
+    until: Instant,
+) -> Result<(usize, Vec<String>), PathBuf> {
     let _locks = hold_locks(target)?;
     let mut removed = 0;
     let mut errors = Vec::new();
     for a in &plan.artifacts {
         let mut ok = true;
         for p in &a.paths {
-            let result = if p.is_dir() {
-                fs::remove_dir_all(p)
-            } else {
-                fs::remove_file(p)
-            };
-            match result {
-                Ok(()) => {}
+            if !reached_without_links(target, p) {
+                ok = false;
+                errors.push(format!("{}: reached through a symlink; left", p.display()));
+                continue;
+            }
+            match delete::path(p, until) {
+                Ok(Removed::All) => {}
+                Ok(Removed::Stopped) => return Ok((removed, errors)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     ok = false;
@@ -153,11 +179,12 @@ pub fn trim(target: &Path, plan: &TrimPlan) -> Result<(usize, Vec<String>), Path
     Ok((removed, errors))
 }
 
-fn read_entries(deps: &Path) -> Vec<Entry> {
+fn read_entries(deps: &Path, until: Instant) -> Vec<Entry> {
     let Ok(rd) = fs::read_dir(deps) else {
         return Vec::new();
     };
     rd.flatten()
+        .take_while(|_| Instant::now() < until)
         .filter_map(|e| {
             let meta = fs::symlink_metadata(e.path()).ok()?;
             Some(Entry {
@@ -168,10 +195,11 @@ fn read_entries(deps: &Path) -> Vec<Entry> {
         .collect()
 }
 
-fn allocated_bytes_of(path: &Path) -> u64 {
+/// `None` once `until` passes inside a directory.
+fn allocated_bytes_of(path: &Path, until: Instant) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
-    if path.is_dir() {
-        return allocated_bytes(path);
+    if is_real_dir(path) {
+        return allocated_bytes_until(path, Some(until));
     }
-    fs::symlink_metadata(path).map_or(0, |m| m.blocks() * 512)
+    Some(fs::symlink_metadata(path).map_or(0, |m| m.blocks() * 512))
 }

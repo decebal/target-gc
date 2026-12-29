@@ -4,10 +4,12 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use common::{backdate, backdate_tree, scratch, DAY};
+use common::{backdate, backdate_tree, far, scratch, DAY};
+use target_gc::delete::Removed;
 use target_gc::discover::{find, Walk};
 use target_gc::liveness::{Evidence, Kind};
 use target_gc::node::{self, expired, hold, remove, remove_trash};
@@ -162,10 +164,10 @@ fn removal_deletes_read_only_packages_and_keeps_the_project_idle() {
 
     let first = node::at(a.clone());
     let second = node::at(b.clone());
-    remove(&first).expect("remove a");
+    remove(&first, far()).expect("remove a");
     assert!(!a.exists());
     assert!(root.join("packages/a/package.json").exists());
-    remove(&second).expect("a sibling's removal must not read as activity");
+    remove(&second, far()).expect("a sibling's removal must not read as activity");
     assert!(!b.exists());
     assert!(node::at(root.join("packages/a/node_modules")).idle(SystemTime::now()) > 89 * DAY);
     let _ = fs::remove_dir_all(&root);
@@ -178,7 +180,7 @@ fn removal_is_refused_after_the_project_changed() {
     backdate_tree(&root, 90 * DAY);
     let scanned = node::at(deps.clone());
     fs::write(root.join("app/index.js"), "edit").expect("edit");
-    assert!(remove(&scanned).is_err());
+    assert!(remove(&scanned, far()).is_err());
     assert!(deps.exists());
     let _ = fs::remove_dir_all(&root);
 }
@@ -189,8 +191,47 @@ fn an_interrupted_removal_is_found_and_finished() {
     let trash = root.join("app/.target-gc-node-trash.1.2");
     fs::create_dir_all(trash.join("pkg")).expect("mkdir");
     assert_eq!(walk(&root).node_trash, vec![trash.clone()]);
-    remove_trash(&trash).expect("finish");
+    remove_trash(&trash, far()).expect("finish");
     assert!(!trash.exists());
-    assert!(remove_trash(&root.join("app")).is_err());
+    assert!(remove_trash(&root.join("app"), far()).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_removal_stopped_at_the_deadline_leaves_trash_the_next_run_finishes() {
+    let root = scratch("node-stopped");
+    let deps = project(&root, "app");
+    backdate_tree(&root, 90 * DAY);
+    let scanned = node::at(deps.clone());
+    let stopped = remove(&scanned, Instant::now()).expect_err("deleted past the deadline");
+    assert!(stopped.reason().contains("deadline"), "{stopped:?}");
+    assert!(!deps.exists());
+    let found = walk(&root).node_trash;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].join("pkg/lib/index.js").exists());
+    assert_eq!(
+        remove_trash(&found[0], Instant::now()),
+        Ok(Removed::Stopped)
+    );
+    assert!(found[0].join("pkg/lib/index.js").exists());
+    remove_trash(&found[0], far()).expect("finish");
+    assert!(!found[0].exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_symlink_in_the_trashs_place_is_never_followed() {
+    let root = scratch("node-trash-link");
+    let outside = root.join("project");
+    fs::create_dir_all(&outside).expect("mkdir");
+    fs::write(outside.join("main.rs"), "fn main() {}").expect("source");
+    fs::create_dir_all(root.join("app")).expect("mkdir app");
+    let trash = root.join("app/.target-gc-node-trash.1.2");
+    symlink(&outside, &trash).expect("symlink");
+    assert!(remove_trash(&trash, far()).is_err());
+    assert!(
+        outside.join("main.rs").exists(),
+        "the link's target was emptied"
+    );
     let _ = fs::remove_dir_all(&root);
 }

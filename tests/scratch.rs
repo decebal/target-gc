@@ -6,10 +6,15 @@
 //! directly rather than trusted.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use target_gc::scratch::{inspect, sweep};
+
+fn far() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
 
 /// A throwaway `target/`-shaped tree. Returns its root.
 fn tree(name: &str) -> std::path::PathBuf {
@@ -39,7 +44,7 @@ fn a_young_temp_dir_survives_and_an_old_one_does_not() {
     let cutoff = SystemTime::now() - Duration::from_secs(3600);
     filetime_backdate(&old, Duration::from_secs(48 * 3600));
 
-    let findings = inspect(&root, cutoff);
+    let findings = inspect(&root, cutoff, far());
     assert_eq!(
         findings.temp_dirs.len(),
         1,
@@ -47,7 +52,7 @@ fn a_young_temp_dir_survives_and_an_old_one_does_not() {
         findings.temp_dirs
     );
 
-    let (removed, errors) = sweep(&findings);
+    let (removed, errors) = sweep(&findings, far());
     assert_eq!(removed, 1, "the old dir should have gone");
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
     assert!(!old.exists(), "the old temp dir survived a sweep");
@@ -70,11 +75,11 @@ fn only_rustc_scratch_names_are_swept() {
     filetime_backdate(&keep, Duration::from_secs(48 * 3600));
     filetime_backdate(&take, Duration::from_secs(48 * 3600));
 
-    let findings = inspect(&root, SystemTime::now() - Duration::from_secs(3600));
+    let findings = inspect(&root, SystemTime::now() - Duration::from_secs(3600), far());
     assert_eq!(findings.temp_dirs.len(), 1);
     assert!(findings.temp_dirs[0].ends_with("rmetaXYZ"));
 
-    sweep(&findings);
+    sweep(&findings, far());
     assert!(keep.exists(), "a non-scratch directory was swept");
 
     let _ = fs::remove_dir_all(&root);
@@ -89,11 +94,11 @@ fn artifact_files_are_counted_and_left_alone() {
     let artifact = deps.join("libexample-abc123.rlib");
     fs::write(&artifact, vec![0u8; 64]).expect("write");
 
-    let findings = inspect(&root, SystemTime::now() - Duration::from_secs(3600));
+    let findings = inspect(&root, SystemTime::now() - Duration::from_secs(3600), far());
     assert_eq!(findings.dep_files, 1);
     assert!(findings.temp_dirs.is_empty());
 
-    sweep(&findings);
+    sweep(&findings, far());
     assert!(artifact.exists(), "an artifact file was removed");
 
     let _ = fs::remove_dir_all(&root);
@@ -137,4 +142,90 @@ fn run_touch(path: &Path, stamp: &str) {
         .status()
         .expect("touch");
     assert!(status.success(), "could not backdate {}", path.display());
+}
+
+#[test]
+fn inspecting_and_sweeping_stop_at_the_deadline() {
+    let root = tree("deadline");
+    let deps = root.join("debug/deps");
+    let old = dir_with_file(&deps, "rustcOLD", 4096);
+    filetime_backdate(&old, Duration::from_secs(48 * 3600));
+    let cutoff = SystemTime::now() - Duration::from_secs(3600);
+
+    assert!(inspect(&root, cutoff, Instant::now()).temp_dirs.is_empty());
+    let findings = inspect(&root, cutoff, far());
+    assert_eq!(findings.temp_dirs.len(), 1);
+    assert_eq!(sweep(&findings, Instant::now()).0, 0);
+    assert!(old.exists(), "nothing goes past the deadline");
+}
+
+#[test]
+fn a_symlinked_profile_or_deps_is_not_followed_out_of_the_build_directory() {
+    let root = tree("symlinked");
+    let outside = root
+        .parent()
+        .expect("parent")
+        .join("target-gc-scratch-outside");
+    let _ = fs::remove_dir_all(&outside);
+    let old = dir_with_file(&outside.join("deps"), "rustcOUTSIDE", 64);
+    filetime_backdate(&old, Duration::from_secs(48 * 3600));
+    symlink(&outside, root.join("linked")).expect("symlink profile");
+    fs::create_dir_all(root.join("release")).expect("mkdir release");
+    symlink(outside.join("deps"), root.join("release/deps")).expect("symlink deps");
+
+    let cutoff = SystemTime::now() - Duration::from_secs(3600);
+    let findings = inspect(&root, cutoff, far());
+    assert!(
+        !findings
+            .temp_dirs
+            .iter()
+            .any(|d| d.ends_with("rustcOUTSIDE")),
+        "{:?}",
+        findings.temp_dirs
+    );
+    sweep(&findings, far());
+    assert!(
+        old.exists(),
+        "scratch outside the build directory was deleted"
+    );
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn a_symlinked_build_directory_is_not_inspected() {
+    let real = tree("linked-real");
+    let old = dir_with_file(&real.join("debug/deps"), "rustcREAL", 64);
+    filetime_backdate(&old, Duration::from_secs(48 * 3600));
+    let link = real.with_file_name(format!("target-sweep-link-{}", std::process::id()));
+    let _ = fs::remove_file(&link);
+    symlink(&real, &link).expect("symlink target");
+
+    let cutoff = SystemTime::now() - Duration::from_secs(3600);
+    let findings = inspect(&link, cutoff, far());
+    assert!(findings.temp_dirs.is_empty(), "{:?}", findings.temp_dirs);
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir_all(&real);
+}
+
+#[test]
+fn a_deps_swapped_for_a_symlink_after_the_inspection_is_not_swept() {
+    let root = tree("swapped");
+    let old = dir_with_file(&root.join("debug/deps"), "rustcSWAP", 64);
+    filetime_backdate(&old, Duration::from_secs(48 * 3600));
+    let cutoff = SystemTime::now() - Duration::from_secs(3600);
+    let findings = inspect(&root, cutoff, far());
+    assert_eq!(findings.temp_dirs.len(), 1);
+
+    let outside = root.with_file_name(format!("target-sweep-out-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&outside);
+    fs::rename(root.join("debug/deps"), &outside).expect("move deps out");
+    symlink(&outside, root.join("debug/deps")).expect("symlink deps");
+    let (removed, errors) = sweep(&findings, far());
+    assert_eq!((removed, errors.len()), (0, 1), "{errors:?}");
+    assert!(
+        outside.join("rustcSWAP/scratch.o").exists(),
+        "swept through the link"
+    );
+    let _ = fs::remove_dir_all(&outside);
+    let _ = fs::remove_dir_all(&root);
 }

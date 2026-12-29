@@ -14,10 +14,10 @@
 //!   how an MCP server or a launchd agent running the project's code shows up.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::delete::{self, Removed};
 use crate::evict::Refusal;
 use crate::liveness::{occupant, session_scope, Evidence, Kind};
 use crate::protect::{protection, referenced_by, Source};
@@ -145,7 +145,8 @@ pub fn expired(found: Vec<(Target, Option<Hold>)>, idle: Duration, now: SystemTi
 
 /// Re-verify from disk, rename aside, delete. The caller re-checks [`hold`]
 /// against a fresh process snapshot first.
-pub fn remove(deps: &Target) -> Result<(), Refusal> {
+/// The delete stops at `until`, leaving the trash directory to the next run.
+pub fn remove(deps: &Target, until: Instant) -> Result<(), Refusal> {
     let path = &deps.path;
     let meta = fs::symlink_metadata(path)
         .map_err(|e| Refusal::Skipped(format!("no longer readable: {e}")))?;
@@ -163,12 +164,17 @@ pub fn remove(deps: &Target) -> Result<(), Refusal> {
     let project_mtime = mtime(&deps.project);
     let trash = trash_path(path);
     fs::rename(path, &trash).map_err(|e| Refusal::Failed(format!("rename aside failed: {e}")))?;
-    let removed = remove_tree(&trash).map_err(|e| {
-        Refusal::Failed(format!(
+    let removed = match delete::tree(&trash, until) {
+        Ok(Removed::All) => Ok(()),
+        Ok(Removed::Stopped) => Err(Refusal::Stopped(format!(
+            "renamed to {}; the delete stopped at the run's deadline and the next run finishes it",
+            trash.display()
+        ))),
+        Err(e) => Err(Refusal::Failed(format!(
             "renamed to {} but the delete failed ({e}); the next run finishes it",
             trash.display()
-        ))
-    });
+        ))),
+    };
     // The rename moved the project's mtime. Left there, it would read as
     // activity and keep every sibling package in a monorepo for another
     // idle period.
@@ -176,43 +182,21 @@ pub fn remove(deps: &Target) -> Result<(), Refusal> {
     removed
 }
 
-/// Finish deleting a `node_modules` an interrupted run renamed aside.
-pub fn remove_trash(trash: &Path) -> Result<(), String> {
+/// Finish deleting a `node_modules` an interrupted run renamed aside, or as
+/// much of it as fits before `until`.
+pub fn remove_trash(trash: &Path, until: Instant) -> Result<Removed, String> {
     let is_ours = trash
         .file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with(TRASH_PREFIX));
-    if !is_ours {
+    // A symlink put in the trash's place since the scan is not ours.
+    let is_dir = fs::symlink_metadata(trash).is_ok_and(|m| m.is_dir());
+    if !is_ours || !is_dir {
         return Err(format!(
             "{} is not a target-gc trash directory",
             trash.display()
         ));
     }
-    remove_tree(trash).map_err(|e| format!("{}: {e}", trash.display()))
-}
-
-/// Packages ship read-only directories, which `remove_dir_all` cannot empty.
-/// On failure every real directory (never a symlink's target) is made
-/// writable by its owner and the delete is tried once more.
-fn remove_tree(dir: &Path) -> std::io::Result<()> {
-    if fs::remove_dir_all(dir).is_ok() {
-        return Ok(());
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&d) else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let mut perms = meta.permissions();
-        perms.set_mode(perms.mode() | 0o700);
-        let _ = fs::set_permissions(&d, perms);
-        if let Ok(entries) = fs::read_dir(&d) {
-            stack.extend(entries.flatten().map(|e| e.path()));
-        }
-    }
-    fs::remove_dir_all(dir)
+    delete::tree(trash, until).map_err(|e| format!("{}: {e}", trash.display()))
 }
 
 fn trash_path(path: &Path) -> PathBuf {

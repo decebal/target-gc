@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by cargo.\n\
@@ -59,3 +59,8 @@ pub fn backdate_tree(root: &Path, ago: Duration) {
 }
 
 pub const DAY: Duration = Duration::from_secs(86_400);
+
+/// A deadline no test reaches.
+pub fn far() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}

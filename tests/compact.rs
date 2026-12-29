@@ -1,6 +1,6 @@
 //! Compacting a sparse bundle after space inside it was freed: detach,
 //! compact, attach again at the same mount point; deferred while a process
-//! holds the image, forced only past the holders the config names.
+//! holds the image, except by holders the config allows to be stopped.
 
 mod common;
 
@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 use common::scratch;
 use target_gc::compact::{
-    decide, parse_holders, parse_info, reclaimable, reclaimed_line, Detach, Holder,
+    decide, decide_refused, hdiutil_error, parse_holders, parse_info, reclaimable, reclaimed_line,
+    Detach, Holder,
 };
 use target_gc::config::Settings;
 use target_gc::toml_subset::Config;
@@ -72,16 +73,41 @@ fn only_holders_the_config_names_are_detached_by_force() {
     let ra = holder(12, "rust-analyzer-proc-macro-srv");
     assert_eq!(
         decide(std::slice::from_ref(&ra), &force),
-        Ok(Detach::Forced(vec![ra.clone()]))
+        Ok(Detach::Stop(vec![ra.clone()]))
     );
     // Linux cuts comm at 15 bytes.
     let cut = holder(13, "rust-analyzer-p");
-    assert!(matches!(decide(&[cut], &force), Ok(Detach::Forced(_))));
+    assert!(matches!(decide(&[cut], &force), Ok(Detach::Stop(_))));
 
     let why = decide(&[ra, holder(40, "cargo")], &force).unwrap_err();
     assert!(why.contains("pid 40 (cargo)"), "{why}");
     assert!(!why.contains("pid 12"), "{why}");
     assert!(decide(&[holder(41, "rust")], &force).is_err());
+}
+
+#[test]
+fn a_refused_detach_with_no_holder_in_sight_is_never_forced() {
+    let force = vec!["rust-analyzer-proc-macro-srv".to_string()];
+    // The refusal proves a holder lsof cannot see, such as root's mds_stores.
+    let why = decide_refused(&[], &force).unwrap_err();
+    assert!(why.contains("sees no holder"), "{why}");
+
+    let ra = holder(12, "rust-analyzer-proc-macro-srv");
+    assert_eq!(
+        decide_refused(std::slice::from_ref(&ra), &force),
+        Ok(Detach::Stop(vec![ra.clone()]))
+    );
+    assert!(decide_refused(&[ra, holder(40, "cargo")], &force).is_err());
+}
+
+#[test]
+fn hdiutil_failures_are_named_past_its_deprecation_warnings() {
+    let err = "hdiutil: WARNING: 'hdiutil attach -mountpoint ...' is deprecated. Please use 'diskutil image attach --mountPoint ...' instead.\nhdiutil: attach failed - Resource temporarily unavailable\n";
+    assert_eq!(
+        hdiutil_error(err).as_deref(),
+        Some("hdiutil: attach failed - Resource temporarily unavailable")
+    );
+    assert_eq!(hdiutil_error("hdiutil: WARNING: deprecated\n"), None);
 }
 
 #[test]
@@ -234,8 +260,10 @@ mod images {
                 min: 1 << 20,
                 force_holders: force,
                 state_dir: &self.root,
-                deadline: Instant::now() + Duration::from_secs(200),
+                deadline: Instant::now() + Duration::from_secs(260),
+                deadline_secs: Duration::from_secs(260),
                 dry_run: false,
+                runner: &compact::System,
             }
         }
     }
@@ -282,7 +310,7 @@ mod images {
 
         let out = compact::run(&img.options(&images, &force));
         assert!(
-            matches!(&out[0].1, Outcome::Compacted { forced, .. } if forced.is_empty()),
+            matches!(&out[0].1, Outcome::Compacted { stopped, .. } if stopped.is_empty()),
             "{out:?}"
         );
         assert!(img.mounted_here());
@@ -296,7 +324,7 @@ mod images {
     }
 
     #[test]
-    fn a_process_on_the_image_defers_it_unless_the_config_allows_forcing() {
+    fn a_process_on_the_image_defers_it_unless_the_config_allows_stopping_it() {
         let img = Image::new("compact-held");
         img.churn(64);
         let images = [img.bundle.clone()];
@@ -316,7 +344,7 @@ mod images {
         let sleep = vec!["sleep".to_string()];
         let out = compact::run(&img.options(&images, &sleep));
         assert!(
-            matches!(&out[0].1, Outcome::Compacted { forced, .. } if forced.iter().any(|h| h.pid == child.id())),
+            matches!(&out[0].1, Outcome::Compacted { stopped, .. } if stopped.iter().any(|h| h.pid == child.id())),
             "{out:?}"
         );
         assert!(img.mounted_here());
@@ -350,7 +378,9 @@ mod images {
             force_holders: &force,
             state_dir: &root,
             deadline: Instant::now() + Duration::from_secs(30),
+            deadline_secs: Duration::from_secs(30),
             dry_run: false,
+            runner: &compact::System,
         });
         assert_eq!(out[0].1, Outcome::Deferred("not attached".into()));
         let _ = fs::remove_dir_all(&root);
@@ -387,9 +417,12 @@ mod images {
         fs::create_dir_all(bundle.join("bands")).expect("mkdir");
         fs::write(bundle.join("bands/0"), vec![1u8; 3 << 20]).expect("band");
         let later = Instant::now() + Duration::from_secs(30);
-        let size = compact::footprint(&bundle, later).expect("sized");
+        let size = compact::footprint(&compact::System, &bundle, later).expect("sized");
         assert!((3 << 20..4 << 20).contains(&size), "{size}");
-        assert_eq!(compact::footprint(&bundle, Instant::now()), None);
+        assert_eq!(
+            compact::footprint(&compact::System, &bundle, Instant::now()),
+            None
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

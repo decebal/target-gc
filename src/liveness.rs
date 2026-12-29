@@ -24,13 +24,13 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::discover::{profile_dirs, LOCK_FILES};
 use crate::{bounded, is_under, Hold, Target};
 
 const LSOF: &str = "/usr/sbin/lsof";
-const LSOF_TIMEOUT: Duration = Duration::from_secs(60);
+pub const LSOF_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -159,6 +159,11 @@ pub fn hold(target: &Target, evidence: &[Evidence], writers: &[String]) -> Optio
 /// A snapshot of every process's cwd and executable. `None` when it could not
 /// be taken, which callers treat as "cannot prove anything is free".
 pub fn snapshot() -> Option<Vec<Evidence>> {
+    snapshot_until(Instant::now() + LSOF_TIMEOUT)
+}
+
+/// [`snapshot`], never past `until`.
+pub fn snapshot_until(until: Instant) -> Option<Vec<Evidence>> {
     let me = std::process::id();
     let evidence = if Path::new("/proc/self/cwd").exists() {
         snapshot_proc(Path::new("/proc"))
@@ -168,7 +173,8 @@ pub fn snapshot() -> Option<Vec<Evidence>> {
         // started from.
         cmd.current_dir("/")
             .args(["-w", "-n", "-P", "-F", "pcfn", "-d", "cwd,txt"]);
-        let out = bounded::run(cmd, LSOF_TIMEOUT)?;
+        let left = LSOF_TIMEOUT.min(until.saturating_duration_since(Instant::now()));
+        let out = bounded::run(cmd, left)?;
         parse_lsof(&out.stdout)
     };
     let evidence: Vec<Evidence> = evidence.into_iter().filter(|e| e.pid != me).collect();

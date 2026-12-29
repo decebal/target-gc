@@ -94,7 +94,8 @@ full, list the bundle in `compact_images`, then `target-gc compact --dry-run`
 shows what it would give back and who holds the image. `target-gc compact`
 does it now; the hourly run does it first, before its scan, whenever it
 is due. Do not run `hdiutil
-detach -force` by hand: the tool forces only past the holders configured, and
+detach -force` by hand: it pulls the volume from under every holder, including
+root's. The tool never forces; it stops only the holders configured, and
 attaches the image again.
 
 ## When the disk is still full after a run
@@ -121,7 +122,7 @@ the user's call, and a killed cold build costs more than the space it frees.
 | `node_modules_idle_days` | `"60"` | A project's `node_modules` is removed once its checkout is idle this long and nothing uses or names it; `"0"` = never |
 | `compact_images` | `[]` | APFS sparse bundles (absolute paths) the run compacts once space inside them is freed: detach, `hdiutil compact`, attach at the same mount point |
 | `compact_min_size` | `"10G"` | Compact only when the drive would get at least this back |
-| `compact_force_holders` | `["rust-analyzer-proc-macro-srv"]` | The only processes a detach is forced past; any other holder defers the compaction to the next run |
+| `compact_force_holders` | `["rust-analyzer-proc-macro-srv"]` | The only processes a compaction may stop (SIGTERM, then a plain detach again) when they make the detach refuse; any other holder defers the compaction to the next run |
 | `protect` | `[]` | Paths never touched |
 | `scan_files` | shell rc files, `~/.claude.json`, … | Files that may name a binary inside a build directory |
 
