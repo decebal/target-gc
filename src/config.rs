@@ -16,7 +16,7 @@
 //! node_modules_idle_days = "60"  # remove node_modules of projects idle this long; "0" = never
 //! compact_images = []      # sparse bundles to compact once space inside them is freed
 //! compact_min_size = "10G" # compact when the drive would get at least this back
-//! compact_force_holders = ["rust-analyzer-proc-macro-srv"]  # holders a detach may force
+//! compact_force_holders = ["rust-analyzer-proc-macro-srv"]  # holders a compaction may stop
 //! ```
 //!
 //! Numbers are quoted: the reader supports strings and lists only, on purpose
@@ -59,8 +59,8 @@ pub struct Settings {
     /// disables it. See [`crate::compact`].
     pub compact_images: Vec<PathBuf>,
     pub compact_min: u64,
-    /// The only processes whose open files a compaction may force a detach
-    /// past.
+    /// The only processes a compaction may stop (SIGTERM, then a plain detach
+    /// again) when their open files make the detach refuse.
     pub compact_force_holders: Vec<String>,
     pub max_depth: usize,
     pub deadline: Duration,

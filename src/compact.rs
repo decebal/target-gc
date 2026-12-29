@@ -13,7 +13,7 @@
 //! - A process with a file open on the image defers the compaction to the next
 //!   run, unless every holder is in `compact_force_holders` (by default
 //!   rust-analyzer's proc-macro server, which keeps dylibs open and restarts
-//!   itself). Then, and only then, the detach is forced.
+//!   itself). Then, and only then, those holders may be stopped.
 //! - The trigger is the bundle's size on the drive minus what the image uses,
 //!   past what the previous compaction could not reclaim (`compact.json`). A
 //!   failed compaction counts as reclaiming nothing, so it is not retried
@@ -29,8 +29,19 @@
 //!   `compact.json`; attaching it again is attempted even after a failed
 //!   compaction, checked against `hdiutil info`, and retried by every later
 //!   run until it holds.
-//! - The detach is tried plain first. Forced only when that is refused and a
-//!   second lsof still shows nothing but allowed holders.
+//! - The detach is never forced: `-force` pulls the volume from under every
+//!   holder, including ones lsof run as the user cannot see (Spotlight's
+//!   `mds_stores` runs as root). A plain detach is tried first. When it is
+//!   refused, a second lsof must show holders, every one of them allowed;
+//!   those are sent SIGTERM (each pid's command checked again just before),
+//!   given [`STOP_PHASE`] to exit, lsof runs again (a holder rust-analyzer
+//!   restarted under a new pid shows there), and the plain detach is tried
+//!   once more. A refusal with no holder in sight defers. One that outlasts
+//!   the stop defers and backs off like a failed compaction, so the holders
+//!   are not killed again every run.
+//! - Every helper's timeout is cut to what is left of the run's deadline, and
+//!   [`RESERVE`] is the worst case of a whole compaction, so one that starts
+//!   ends inside the deadline.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -41,29 +52,86 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::bounded;
+use crate::bounded::{self, Ran};
 use crate::disk;
 
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const LSOF: &str = "/usr/sbin/lsof";
 const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
 const DU: &str = "/usr/bin/du";
+const PS: &str = "/bin/ps";
+const KILL: &str = "/bin/kill";
 const DU_TIMEOUT: Duration = Duration::from_secs(60);
-const INFO_TIMEOUT: Duration = Duration::from_secs(15);
-const LSOF_TIMEOUT: Duration = Duration::from_secs(30);
-const DETACH_TIMEOUT: Duration = Duration::from_secs(15);
+pub const INFO_TIMEOUT: Duration = Duration::from_secs(15);
+pub const LSOF_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DETACH_TIMEOUT: Duration = Duration::from_secs(15);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
 const ATTACH_RETRY: Duration = Duration::from_secs(2);
+/// An attach try given less than this would only be killed at once and hide
+/// the reason an earlier try reported.
+const MIN_ATTACH_TRY: Duration = Duration::from_secs(1);
+/// Kept free after each attach try for the `hdiutil info` that checks it.
+const INFO_SLICE: Duration = Duration::from_secs(5);
 /// Attach retries, each checked against `hdiutil info`, until this has passed.
-const ATTACH_PHASE: Duration = Duration::from_secs(45);
+pub const ATTACH_PHASE: Duration = Duration::from_secs(45);
+/// Checking, signalling and waiting out the allowed holders, all of it.
+pub const STOP_PHASE: Duration = Duration::from_secs(10);
+const PS_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_POLL: Duration = Duration::from_millis(250);
+/// A `kill` given less than this would be cut off before it runs.
+const MIN_KILL: Duration = Duration::from_millis(500);
 /// The least a compaction is given once the image is detached. Dropping free
 /// bands took 0.2 s for 3 GiB on a scratch image.
-const MIN_COMPACT: Duration = Duration::from_secs(20);
-const ESTIMATE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MIN_COMPACT: Duration = Duration::from_secs(20);
 
-/// Time a compaction needs left on the run's deadline to start at all: two
-/// detaches with an lsof between them, the least compaction, the attach.
-pub const RESERVE: Duration = Duration::from_secs(15 + 30 + 15 + 20 + 45);
+/// Time a compaction needs left on the run's deadline to start at all: a
+/// refused detach and its `hdiutil info` check, an lsof, stopping the allowed
+/// holders, the lsof after the stop, the second detach and its check, the
+/// least compaction, the attach, and [`AFTER`]. A `deadline_secs` below it
+/// never compacts.
+pub const RESERVE: Duration =
+    Duration::from_secs(15 + 15 + 30 + 10 + 30 + 15 + 15 + 20 + 45 + AFTER.as_secs());
+
+/// What the run spends before a compaction may start: the lock, the pending
+/// checks, `hdiutil info`, the two `df`, the `du` and the lsof. Under a second
+/// on a scratch image; the margin is for a slow drive.
+pub const STARTUP: Duration = Duration::from_secs(15);
+/// The least `deadline_secs` that can compact.
+pub const MIN_DEADLINE: Duration = Duration::from_secs(RESERVE.as_secs() + STARTUP.as_secs());
+
+/// `df` inside a compaction: the host before and after, the volume after.
+pub const DF_TIMEOUT: Duration = Duration::from_secs(5);
+/// The `du` that records what the compaction could not reclaim. 0.2 s on a
+/// 17,000-band bundle under `taskpolicy -d standard`.
+pub const POST_DU: Duration = Duration::from_secs(20);
+/// Kept after the attach for the two `df` and the `du`.
+pub const AFTER: Duration = Duration::from_secs(2 * DF_TIMEOUT.as_secs() + POST_DU.as_secs());
+
+/// Runs the helpers and keeps time. The tests replace it to script `hdiutil`
+/// and `lsof` and to run a whole cycle on a virtual clock.
+pub trait Runner {
+    fn run(&self, command: Command, timeout: Duration) -> Ran;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, d: Duration) {
+        thread::sleep(d);
+    }
+}
+
+/// The real helpers and the real clock.
+pub struct System;
+
+impl Runner for System {
+    fn run(&self, command: Command, timeout: Duration) -> Ran {
+        bounded::run_status(command, timeout)
+    }
+}
+
+/// `timeout`, cut to what is left before `until`.
+fn within(r: &dyn Runner, timeout: Duration, until: Instant) -> Duration {
+    timeout.min(until.saturating_duration_since(r.now()))
+}
 
 /// The compaction state, see [`State`].
 pub const STATE_FILE: &str = "compact.json";
@@ -147,8 +215,8 @@ pub fn parse_holders(output: &str) -> Vec<Holder> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Detach {
     Plain,
-    /// Every holder is one `compact_force_holders` allows to lose its files.
-    Forced(Vec<Holder>),
+    /// Every holder is one `compact_force_holders` allows to be stopped.
+    Stop(Vec<Holder>),
 }
 
 /// How to detach given who holds the image, or why not to. A Linux-style
@@ -157,21 +225,41 @@ pub fn decide(holders: &[Holder], force_holders: &[String]) -> Result<Detach, St
     if holders.is_empty() {
         return Ok(Detach::Plain);
     }
-    let allowed = |h: &Holder| {
-        force_holders.iter().any(|f| {
-            *f == h.command || (h.command.len() >= 15 && f.starts_with(h.command.as_str()))
-        })
-    };
     let busy: Vec<String> = holders
         .iter()
-        .filter(|h| !allowed(h))
+        .filter(|h| !allowed(&h.command, force_holders))
         .map(|h| format!("pid {} ({})", h.pid, h.command))
         .collect();
     if busy.is_empty() {
-        Ok(Detach::Forced(holders.to_vec()))
+        Ok(Detach::Stop(holders.to_vec()))
     } else {
         Err(format!("held by {}", busy.join(", ")))
     }
+}
+
+fn allowed(command: &str, force_holders: &[String]) -> bool {
+    force_holders
+        .iter()
+        .any(|f| f == command || (command.len() >= 15 && f.starts_with(command)))
+}
+
+/// How to detach once a plain detach was refused, given a fresh lsof. The
+/// refusal proves a holder exists, so an empty list means lsof cannot see it.
+pub fn decide_refused(holders: &[Holder], force_holders: &[String]) -> Result<Detach, String> {
+    if holders.is_empty() {
+        return Err("the detach was refused and lsof sees no holder (one it cannot see, such as a root process)".into());
+    }
+    decide(holders, force_holders)
+}
+
+/// The reason in hdiutil's stderr: its last line that is not a deprecation
+/// warning.
+pub fn hdiutil_error(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with("hdiutil: WARNING"))
+        .map(str::to_string)
 }
 
 /// Bytes the bundle occupies on the drive beyond what the image uses, minus
@@ -196,15 +284,16 @@ pub enum Outcome {
     NotDue {
         estimate: u64,
     },
-    /// A dry run found it due; `forced` lists the holders a real run would
-    /// detach it from.
+    /// A dry run found it due; `stopped` lists the holders a real run would
+    /// stop if the plain detach is refused.
     Due {
         estimate: u64,
-        forced: Vec<Holder>,
+        stopped: Vec<Holder>,
     },
     Deferred(String),
     Compacted {
-        forced: Vec<Holder>,
+        /// Allowed holders sent SIGTERM so the plain detach could go through.
+        stopped: Vec<Holder>,
         reclaimed: Option<String>,
         /// Paths found in the empty mount point and now hidden under the
         /// volume.
@@ -226,15 +315,15 @@ impl Outcome {
             Outcome::NotDue { estimate } => {
                 json!({ "image": image, "not_due": true, "estimate": estimate })
             }
-            Outcome::Due { estimate, forced } => json!({
+            Outcome::Due { estimate, stopped } => json!({
                 "image": image,
                 "due": true,
                 "estimate": estimate,
-                "forced": forced.iter().map(|h| json!({ "pid": h.pid, "command": h.command })).collect::<Vec<_>>(),
+                "stopped": stopped.iter().map(|h| json!({ "pid": h.pid, "command": h.command })).collect::<Vec<_>>(),
             }),
             Outcome::Deferred(why) => json!({ "image": image, "deferred": why }),
             Outcome::Compacted {
-                forced,
+                stopped,
                 reclaimed,
                 hidden,
                 host_before,
@@ -242,7 +331,7 @@ impl Outcome {
             } => json!({
                 "image": image,
                 "compacted": reclaimed,
-                "forced": forced.iter().map(|h| json!({ "pid": h.pid, "command": h.command })).collect::<Vec<_>>(),
+                "stopped": stopped.iter().map(|h| json!({ "pid": h.pid, "command": h.command })).collect::<Vec<_>>(),
                 "hidden": hidden,
                 "host_freed": host_after.saturating_sub(*host_before),
             }),
@@ -258,39 +347,49 @@ impl Outcome {
     }
 }
 
-fn hdiutil(args: &[&str], timeout: Duration) -> Option<bounded::Finished> {
-    let mut cmd = Command::new(HDIUTIL);
-    cmd.current_dir("/").args(args);
-    bounded::run(cmd, timeout)
+/// Under `taskpolicy -d standard`, as [`footprint`] runs `du`: the scheduled
+/// job's low-priority I/O passes to hdiutil and the helper it starts. Under
+/// launchd with the job's keys, on a scratch bundle of 1,012 bands, compact
+/// took 106 s against 4 s and attach 12 s against 2 s; attach has
+/// [`ATTACH_TIMEOUT`] per try and a real bundle has 17,000 bands.
+pub fn hdiutil_command(args: &[&str]) -> Command {
+    let mut cmd = Command::new(TASKPOLICY);
+    cmd.current_dir("/")
+        .args(["-d", "standard", HDIUTIL])
+        .args(args);
+    cmd
 }
 
-pub fn attached() -> Option<Vec<Attached>> {
-    let out = hdiutil(&["info"], INFO_TIMEOUT)?;
+fn hdiutil(r: &dyn Runner, args: &[&str], timeout: Duration) -> Ran {
+    r.run(hdiutil_command(args), timeout)
+}
+
+/// What `hdiutil info` lists, given at most [`INFO_TIMEOUT`] and never past
+/// `until`.
+pub fn attached_until(r: &dyn Runner, until: Instant) -> Option<Vec<Attached>> {
+    let out = hdiutil(r, &["info"], within(r, INFO_TIMEOUT, until)).finished()?;
     out.success.then(|| parse_info(&out.stdout))
 }
 
-fn mounted_at(image: &Path, mount: &Path) -> bool {
-    attached().is_some_and(|list| {
-        list.iter()
-            .any(|a| a.image == image && a.mount.as_deref() == Some(mount))
-    })
+pub fn attached() -> Option<Vec<Attached>> {
+    attached_until(&System, Instant::now() + INFO_TIMEOUT)
 }
 
 /// `Some(false)` once `hdiutil info` no longer lists the image.
-fn still_attached(image: &Path) -> Option<bool> {
-    attached().map(|list| list.iter().any(|a| a.image == image))
+fn still_attached(r: &dyn Runner, image: &Path, until: Instant) -> Option<bool> {
+    attached_until(r, until).map(|list| list.iter().any(|a| a.image == image))
 }
 
 /// Every process with a file open on the volume mounted at `mount`, this one
 /// excepted. `None` when lsof could not run, which defers the compaction.
-pub fn holders(mount: &Path) -> Option<Vec<Holder>> {
+fn holders(r: &dyn Runner, mount: &Path, until: Instant) -> Option<Vec<Holder>> {
     let mut cmd = Command::new(LSOF);
     // From `/`, so lsof's own cwd is never on the image.
     cmd.current_dir("/")
         .args(["-w", "-n", "-P", "+c", "0", "-F", "pc"])
         .arg(mount);
     // lsof exits 1 when nothing has a file open there.
-    let out = bounded::run(cmd, LSOF_TIMEOUT)?;
+    let out = r.run(cmd, within(r, LSOF_TIMEOUT, until)).finished()?;
     let me = std::process::id();
     Some(
         parse_holders(&out.stdout)
@@ -298,6 +397,66 @@ pub fn holders(mount: &Path) -> Option<Vec<Holder>> {
             .filter(|h| h.pid != me)
             .collect(),
     )
+}
+
+/// The command `pid` runs now, as lsof names it (`ps` gives the path).
+fn command_of(r: &dyn Runner, pid: u32, until: Instant) -> Option<String> {
+    let mut cmd = Command::new(PS);
+    cmd.args(["-o", "comm=", "-p", &pid.to_string()]);
+    let out = r.run(cmd, within(r, PS_TIMEOUT, until)).finished()?;
+    if !out.success {
+        return None;
+    }
+    let line = out.stdout.trim();
+    let name = Path::new(line).file_name()?.to_string_lossy().into_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether `ps`'s name for a pid is the command lsof saw: the same, or a
+/// Linux-style 15-byte `comm` it starts with.
+fn same_command(seen: &str, now: Option<&str>) -> bool {
+    now.is_some_and(|n| n == seen || (seen.len() >= 15 && n.starts_with(seen)))
+}
+
+/// SIGTERM to each holder still running the command lsof saw and still
+/// allowed, then wait until they are gone or `until`. Returns the holders
+/// signalled. A pid whose command changed belongs to another process now and
+/// is left alone.
+fn stop(
+    r: &dyn Runner,
+    holders: &[Holder],
+    force_holders: &[String],
+    until: Instant,
+) -> Vec<Holder> {
+    let mut stopped = Vec::new();
+    for h in holders {
+        if !allowed(&h.command, force_holders)
+            || !same_command(&h.command, command_of(r, h.pid, until).as_deref())
+        {
+            continue;
+        }
+        let left = within(r, PS_TIMEOUT, until);
+        if left < MIN_KILL {
+            continue;
+        }
+        let mut cmd = Command::new(KILL);
+        cmd.args(["-TERM", &h.pid.to_string()]);
+        // A kill cut off at its timeout may have sent the signal already, so
+        // it is waited on and reported like one that finished.
+        match r.run(cmd, left) {
+            Ran::Finished(o) if !o.success => {}
+            Ran::NotStarted(_) => {}
+            Ran::Finished(_) | Ran::TimedOut => stopped.push(h.clone()),
+        }
+    }
+    while r.now() + STOP_POLL < until
+        && stopped
+            .iter()
+            .any(|h| same_command(&h.command, command_of(r, h.pid, until).as_deref()))
+    {
+        r.sleep(STOP_POLL);
+    }
+    stopped
 }
 
 /// `compact.json`: what each image's last compaction could not reclaim, the
@@ -354,13 +513,12 @@ impl State {
 /// What the image takes on its drive, from `du`. The scheduled job runs
 /// with low-priority I/O, under which a `du` of a 17,000-band bundle took
 /// 78 s against 0.2 s; `taskpolicy` gives the child standard I/O.
-pub fn footprint(image: &Path, deadline: Instant) -> Option<u64> {
+pub fn footprint(r: &dyn Runner, image: &Path, deadline: Instant) -> Option<u64> {
     let mut cmd = Command::new(TASKPOLICY);
     cmd.current_dir("/")
         .args(["-d", "standard", DU, "-sk"])
         .arg(image);
-    let left = deadline.saturating_duration_since(Instant::now());
-    let out = bounded::run(cmd, left.min(DU_TIMEOUT))?;
+    let out = r.run(cmd, within(r, DU_TIMEOUT, deadline)).finished()?;
     if !out.success {
         return None;
     }
@@ -368,9 +526,34 @@ pub fn footprint(image: &Path, deadline: Instant) -> Option<u64> {
     Some(kib * 1024)
 }
 
+/// `df` of `path`, never past `until`.
+fn space(r: &dyn Runner, path: &Path, until: Instant) -> Option<disk::Space> {
+    let out = r
+        .run(disk::df_command(path), within(r, DF_TIMEOUT, until))
+        .finished()?;
+    out.success.then(|| disk::parse_df(&out.stdout)).flatten()
+}
+
 /// What the volume inside the image holds.
-fn used(mount: &Path) -> Option<u64> {
-    disk::space(mount).map(|s| s.total.saturating_sub(s.available))
+fn used(r: &dyn Runner, mount: &Path, until: Instant) -> Option<u64> {
+    space(r, mount, until).map(|s| s.total.saturating_sub(s.available))
+}
+
+/// What `hdiutil info` says of an image this tool detached. The detach
+/// record goes only on `Mounted`: the image is back and has a volume.
+enum Seen {
+    Gone,
+    Mounted,
+    /// Attached, no volume: a detach killed between unmount and eject.
+    NoVolume,
+}
+
+fn seen(list: &[Attached], image: &Path) -> Seen {
+    match list.iter().find(|a| a.image == image) {
+        None => Seen::Gone,
+        Some(a) if a.mount.is_some() => Seen::Mounted,
+        Some(_) => Seen::NoVolume,
+    }
 }
 
 /// What a compaction would return now. From the bundle's size past the
@@ -392,13 +575,23 @@ pub struct Options<'a> {
     pub force_holders: &'a [String],
     pub state_dir: &'a Path,
     pub deadline: Instant,
+    /// `deadline_secs` as configured: below [`MIN_DEADLINE`] no run can ever
+    /// compact, which is reported as a failure rather than a deferral.
+    pub deadline_secs: Duration,
     pub dry_run: bool,
+    pub runner: &'a dyn Runner,
+}
+
+/// The end of an attach phase that starts now.
+fn attach_end(r: &dyn Runner, deadline: Instant) -> Instant {
+    (r.now() + ATTACH_PHASE).min(deadline)
 }
 
 /// Attach again each image a previous run left detached, then compact each
 /// configured image that is due, in order, while the deadline leaves
 /// [`RESERVE`].
 pub fn run(opts: &Options) -> Vec<(PathBuf, Outcome)> {
+    let r = opts.runner;
     let mut out = Vec::new();
     if opts.images.is_empty() {
         return out;
@@ -411,9 +604,16 @@ pub fn run(opts: &Options) -> Vec<(PathBuf, Outcome)> {
             .map(|(i, m)| (i.clone(), m.clone()))
             .collect();
         for (image, mount) in pending {
-            match still_attached(&image) {
-                Some(false) => {
-                    let outcome = match attach(&image, &mount, Instant::now() + ATTACH_PHASE) {
+            let Some(list) = attached_until(r, opts.deadline) else {
+                out.push((
+                    image,
+                    Outcome::Failed("left detached; hdiutil info did not answer".into()),
+                ));
+                continue;
+            };
+            match seen(&list, &image) {
+                Seen::Gone => {
+                    let outcome = match attach(r, &image, &mount, attach_end(r, opts.deadline)) {
                         Ok(hidden) => Outcome::Reattached { mount, hidden },
                         Err(why) => Outcome::Failed(why),
                     };
@@ -422,18 +622,15 @@ pub fn run(opts: &Options) -> Vec<(PathBuf, Outcome)> {
                     }
                     out.push((image, outcome));
                 }
-                Some(true) => {
+                Seen::Mounted => {
                     state.detached.remove(&image);
                 }
-                None => out.push((
-                    image,
-                    Outcome::Failed("left detached; hdiutil info did not answer".into()),
-                )),
+                Seen::NoVolume => out.push((image.clone(), no_volume(&image, &mount))),
             }
         }
         let _ = state.save(opts.state_dir);
     }
-    let Some(list) = attached() else {
+    let Some(list) = attached_until(r, opts.deadline) else {
         for image in opts.images {
             out.push((
                 image.clone(),
@@ -443,7 +640,11 @@ pub fn run(opts: &Options) -> Vec<(PathBuf, Outcome)> {
         return out;
     };
     for image in opts.images {
-        if out.iter().any(|(i, o)| i == image && o.is_failure()) {
+        // Attached again this run: detaching it straight away would undo that.
+        if out
+            .iter()
+            .any(|(i, o)| i == image && (o.is_failure() || matches!(o, Outcome::Reattached { .. })))
+        {
             continue;
         }
         let outcome = one(image, &list, &mut state, opts);
@@ -456,6 +657,7 @@ pub fn run(opts: &Options) -> Vec<(PathBuf, Outcome)> {
 }
 
 fn one(image: &Path, list: &[Attached], state: &mut State, opts: &Options) -> Outcome {
+    let r = opts.runner;
     let Some(found) = list.iter().find(|a| a.image == image) else {
         return Outcome::Deferred("not attached".into());
     };
@@ -463,16 +665,16 @@ fn one(image: &Path, list: &[Attached], state: &mut State, opts: &Options) -> Ou
         return Outcome::Deferred("attached without a mounted volume".into());
     };
     let left = state.residue.get(image).copied().unwrap_or(0);
-    let Some(now_used) = used(&mount) else {
+    let Some(now_used) = used(r, &mount, opts.deadline) else {
         return Outcome::Deferred(format!("could not read the volume at {}", mount.display()));
     };
     let peak = state.peak.get(image).copied().unwrap_or(0).max(now_used);
     state.peak.insert(image.to_path_buf(), peak);
-    let est = estimate(footprint(image, opts.deadline), now_used, left, peak);
+    let est = estimate(footprint(r, image, opts.deadline), now_used, left, peak);
     if est < opts.min {
         return Outcome::NotDue { estimate: est };
     }
-    let Some(holding) = holders(&mount) else {
+    let Some(holding) = holders(r, &mount, opts.deadline) else {
         return Outcome::Deferred("lsof did not answer".into());
     };
     let detach = match decide(&holding, opts.force_holders) {
@@ -480,16 +682,27 @@ fn one(image: &Path, list: &[Attached], state: &mut State, opts: &Options) -> Ou
         Err(why) => return Outcome::Deferred(why),
     };
     if opts.dry_run {
-        let forced = match detach {
-            Detach::Forced(h) => h,
+        let stopped = match detach {
+            Detach::Stop(h) => h,
             Detach::Plain => Vec::new(),
         };
         return Outcome::Due {
             estimate: est,
-            forced,
+            stopped,
         };
     }
-    if Instant::now() + RESERVE > opts.deadline {
+    let host = image.parent().unwrap_or(image);
+    let host_before = space(r, host, opts.deadline).map_or(0, |s| s.available);
+    if opts.deadline_secs < MIN_DEADLINE {
+        // Not a passing shortage: this setting never fits a compaction.
+        return Outcome::Failed(format!(
+            "deadline_secs is {} and a compaction needs {}s after the run's start-up checks; raise deadline_secs to at least {}",
+            opts.deadline_secs.as_secs(),
+            RESERVE.as_secs(),
+            MIN_DEADLINE.as_secs()
+        ));
+    }
+    if r.now() + RESERVE > opts.deadline {
         return Outcome::Deferred("too little of the run's deadline left".into());
     }
     state.detached.insert(image.to_path_buf(), mount.clone());
@@ -497,133 +710,322 @@ fn one(image: &Path, list: &[Attached], state: &mut State, opts: &Options) -> Ou
         state.detached.remove(image);
         return Outcome::Deferred(format!("could not record the detach: {e}"));
     }
-    let host = image.parent().unwrap_or(image);
-    let host_before = disk::space(host).map_or(0, |s| s.available);
-    let result = cycle(image, &mount, &found.device, opts);
-    let outcome = match result {
+    // The detach record goes only once `hdiutil info` has shown the image
+    // attached: an image dropped from it while detached is never attached
+    // again. `attach` returns Ok only after that check.
+    match cycle(image, &mount, &found.device, opts) {
         Ok(done) => {
-            let host_after = disk::space(host).map_or(host_before, |s| s.available);
-            let after_used = used(&mount).unwrap_or(now_used);
+            state.detached.remove(image);
+            let host_after = space(r, host, opts.deadline).map_or(host_before, |s| s.available);
+            let after_used = used(r, &mount, opts.deadline).unwrap_or(now_used);
             state.peak.insert(image.to_path_buf(), after_used);
-            if let Some(allocated) = footprint(image, Instant::now() + ESTIMATE_TIMEOUT) {
-                state
-                    .residue
-                    .insert(image.to_path_buf(), reclaimable(allocated, after_used, 0));
-            }
+            let residue = match footprint(r, image, (r.now() + POST_DU).min(opts.deadline)) {
+                Some(allocated) => reclaimable(allocated, after_used, 0),
+                // Unsized: what was due less what the drive got back.
+                None => (est + left).saturating_sub(host_after.saturating_sub(host_before)),
+            };
+            state.residue.insert(image.to_path_buf(), residue);
             Outcome::Compacted {
-                forced: done.forced,
+                stopped: done.stopped,
                 reclaimed: done.reclaimed,
                 hidden: done.hidden,
                 host_before,
                 host_after,
             }
         }
-        Err(Cycle::Busy(why)) => Outcome::Deferred(why),
+        Err(Cycle::Busy(mut busy)) => {
+            if busy.back_off {
+                // Stopping the allowed holders did not free the image; doing
+                // it again every run would only keep killing them.
+                state.residue.insert(image.to_path_buf(), est + left);
+                state.peak.insert(image.to_path_buf(), now_used);
+                busy.why
+                    .push_str("; not tried again until compact_min_size more is freed");
+            }
+            refused(r, image, &mount, state, busy, opts.deadline)
+        }
         Err(Cycle::CompactFailed(why)) => {
+            state.detached.remove(image);
             // Back off: not due again until compact_min_size more is freed.
             state.residue.insert(image.to_path_buf(), est + left);
             state.peak.insert(image.to_path_buf(), now_used);
             Outcome::Failed(why)
         }
-        Err(Cycle::Detached(why)) => return Outcome::Failed(why),
+        Err(Cycle::Skipped(why)) => {
+            state.detached.remove(image);
+            Outcome::Deferred(why)
+        }
+        Err(Cycle::Detached(why)) => {
+            // Not due again until more is freed, so a bundle that keeps the
+            // helper busy past the attach phase is not detached every run.
+            state.residue.insert(image.to_path_buf(), est + left);
+            state.peak.insert(image.to_path_buf(), now_used);
+            Outcome::Failed(why)
+        }
+    }
+}
+
+fn no_volume(image: &Path, mount: &Path) -> Outcome {
+    Outcome::Failed(format!(
+        "detached: {} is attached without a mounted volume; detach it and attach it again: hdiutil detach <its device>, then hdiutil attach {:?} -mountpoint {:?}",
+        image.display(),
+        image.to_string_lossy(),
+        mount.to_string_lossy()
+    ))
+}
+
+/// After a refused detach, with the detach record still in place. It is
+/// dropped only when `hdiutil info` shows the image mounted and no detach
+/// was killed at its timeout: a killed one may still complete, and an image
+/// dropped from the record while detached is never attached again. Gone from
+/// info, it is attached now; otherwise the record stays and the next run's
+/// pending check settles it.
+fn refused(
+    r: &dyn Runner,
+    image: &Path,
+    mount: &Path,
+    state: &mut State,
+    busy: Busy,
+    deadline: Instant,
+) -> Outcome {
+    let why = busy.why;
+    let Some(list) = attached_until(r, deadline) else {
+        return Outcome::Failed(format!(
+            "{why}; hdiutil info did not answer, so the image may be detached: the next run checks and attaches it"
+        ));
     };
-    state.detached.remove(image);
-    outcome
+    match seen(&list, image) {
+        Seen::Gone => match attach(r, image, mount, attach_end(r, deadline)) {
+            Ok(hidden) => {
+                state.detached.remove(image);
+                Outcome::Reattached {
+                    mount: mount.to_path_buf(),
+                    hidden,
+                }
+            }
+            Err(e) => Outcome::Failed(e),
+        },
+        Seen::Mounted if !busy.in_flight => {
+            state.detached.remove(image);
+            Outcome::Deferred(why)
+        }
+        Seen::Mounted | Seen::NoVolume => Outcome::Deferred(format!(
+            "{why}; the detach may still be finishing, so the next run checks the image"
+        )),
+    }
+}
+
+struct Busy {
+    why: String,
+    /// A detach was killed at its timeout and may still complete.
+    in_flight: bool,
+    /// Allowed holders were signalled and the image is still held.
+    back_off: bool,
 }
 
 enum Cycle {
-    /// The detach was refused; nothing changed.
-    Busy(String),
+    /// The detach was refused; the image may still have gone.
+    Busy(Busy),
     /// Attached again, but the compaction failed.
     CompactFailed(String),
     /// Left detached; the next run attaches it.
     Detached(String),
+    /// Attached again without compacting: no time left for it.
+    Skipped(String),
 }
 
 struct Done {
-    forced: Vec<Holder>,
+    stopped: Vec<Holder>,
     reclaimed: Option<String>,
     hidden: Vec<PathBuf>,
 }
 
-/// Detach (plain first; forced only after a fresh lsof still shows nothing
-/// but allowed holders), compact, attach at `mount` again.
+/// Detach (plain; after a refusal, stop the allowed holders a fresh lsof
+/// shows, check that nothing holds it now, and try plain again), compact,
+/// attach at `mount` again.
 fn cycle(image: &Path, mount: &Path, device: &str, opts: &Options) -> Result<Done, Cycle> {
-    let mut forced = Vec::new();
-    if !detach(image, device, false) {
-        let fresh = holders(mount).ok_or_else(|| Cycle::Busy("lsof did not answer".into()))?;
-        match decide(&fresh, opts.force_holders) {
-            Ok(Detach::Forced(h)) => forced = h,
-            Ok(Detach::Plain) => {}
-            Err(why) => return Err(Cycle::Busy(why)),
+    let r = opts.runner;
+    let mut stopped = Vec::new();
+    let first = detach(r, image, device, opts.deadline);
+    if first != Detached::Gone {
+        let mut in_flight = first == Detached::Killed;
+        let busy = |why: String, in_flight: bool, back_off: bool| {
+            Cycle::Busy(Busy {
+                why,
+                in_flight,
+                back_off,
+            })
+        };
+        let Some(fresh) = holders(r, mount, opts.deadline) else {
+            return Err(busy("lsof did not answer".into(), in_flight, false));
+        };
+        let allowed = match decide_refused(&fresh, opts.force_holders) {
+            Ok(Detach::Stop(h)) => h,
+            Ok(Detach::Plain) => Vec::new(),
+            Err(why) => return Err(busy(why, in_flight, false)),
+        };
+        let until = (r.now() + STOP_PHASE).min(opts.deadline);
+        stopped = stop(r, &allowed, opts.force_holders, until);
+        let signalled = !stopped.is_empty();
+        let sent = if signalled {
+            format!(" after SIGTERM to {}", holder_list(&stopped))
+        } else {
+            format!("; none of {} could be signalled", holder_list(&allowed))
+        };
+        // A holder rust-analyzer restarted under a new pid holds it again.
+        let Some(after) = holders(r, mount, opts.deadline) else {
+            return Err(busy(
+                format!("lsof did not answer{sent}"),
+                in_flight,
+                signalled,
+            ));
+        };
+        if !after.is_empty() {
+            return Err(busy(
+                format!("held by {}{sent}", holder_list(&after)),
+                in_flight,
+                signalled,
+            ));
         }
-        if !detach(image, device, true) {
-            return Err(Cycle::Busy(format!("{device} would not detach")));
+        let second = detach(r, image, device, opts.deadline);
+        in_flight |= second == Detached::Killed;
+        if second != Detached::Gone {
+            return Err(busy(
+                format!("{device} would not detach, still refused{sent}"),
+                in_flight,
+                signalled,
+            ));
         }
     }
 
     let image_arg = image.to_string_lossy();
-    let budget = opts
-        .deadline
-        .saturating_duration_since(Instant::now())
-        .saturating_sub(ATTACH_PHASE)
-        .max(MIN_COMPACT);
-    let compacted = hdiutil(&["compact", &image_arg, "-batteryallowed"], budget);
+    // The attach and what follows it keep their share of the deadline.
+    let attach_by = opts.deadline.checked_sub(AFTER).unwrap_or(opts.deadline);
+    let budget = attach_by
+        .saturating_duration_since(r.now())
+        .saturating_sub(ATTACH_PHASE);
+    let compacted = (budget >= MIN_COMPACT)
+        .then(|| hdiutil(r, &["compact", &image_arg, "-batteryallowed"], budget));
 
     // A compaction killed at its deadline is finished by diskimages-helper,
     // which keeps the bundle busy; the attach is retried until it is free.
-    let hidden = attach(image, mount, Instant::now() + ATTACH_PHASE).map_err(Cycle::Detached)?;
+    let hidden = attach(r, image, mount, attach_end(r, attach_by)).map_err(Cycle::Detached)?;
+    let Some(compacted) = compacted else {
+        return Err(Cycle::Skipped(
+            "too little of the run's deadline left to compact; image attached again".into(),
+        ));
+    };
     match compacted {
-        Some(o) if o.success => Ok(Done {
-            forced,
+        Ran::Finished(o) if o.success => Ok(Done {
+            stopped,
             reclaimed: reclaimed_line(&o.stdout),
             hidden,
         }),
-        Some(_) => Err(Cycle::CompactFailed(
+        Ran::Finished(_) => Err(Cycle::CompactFailed(
             "hdiutil compact failed; image attached again".into(),
         )),
-        None => Err(Cycle::CompactFailed(
+        Ran::NotStarted(e) => Err(Cycle::CompactFailed(format!(
+            "hdiutil compact could not start: {e}; image attached again"
+        ))),
+        Ran::TimedOut => Err(Cycle::CompactFailed(
             "hdiutil compact ran past its deadline; diskimages-helper finishes it, image attached again"
                 .into(),
         )),
     }
 }
 
-/// `true` once the image is gone from `hdiutil info`, whatever the detach
-/// command said: a detach killed at its timeout may still complete.
-fn detach(image: &Path, device: &str, force: bool) -> bool {
-    let mut args = vec!["detach", device];
-    if force {
-        args.push("-force");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detached {
+    /// Gone from `hdiutil info`, whatever the detach command said.
+    Gone,
+    Refused,
+    /// Killed at its timeout and still listed; it may yet complete.
+    Killed,
+}
+
+/// A plain detach.
+fn detach(r: &dyn Runner, image: &Path, device: &str, until: Instant) -> Detached {
+    let ran = hdiutil(r, &["detach", device], within(r, DETACH_TIMEOUT, until));
+    if matches!(&ran, Ran::Finished(o) if o.success)
+        || still_attached(r, image, until) == Some(false)
+    {
+        Detached::Gone
+    } else if matches!(ran, Ran::TimedOut) {
+        Detached::Killed
+    } else {
+        Detached::Refused
     }
-    let ok = hdiutil(&args, DETACH_TIMEOUT).is_some_and(|o| o.success);
-    ok || still_attached(image) == Some(false)
+}
+
+fn holder_list(holders: &[Holder]) -> String {
+    holders
+        .iter()
+        .map(|h| format!("pid {} ({})", h.pid, h.command))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Attach at `mount`, retried until `until`, and checked against `hdiutil
 /// info`. Returns what sat in the empty mount point and is now hidden under
 /// the volume: a build started while the image was away writes there.
-fn attach(image: &Path, mount: &Path, until: Instant) -> Result<Vec<PathBuf>, String> {
+fn attach(
+    r: &dyn Runner,
+    image: &Path,
+    mount: &Path,
+    until: Instant,
+) -> Result<Vec<PathBuf>, String> {
     let hidden: Vec<PathBuf> = fs::read_dir(mount)
         .map(|rd| rd.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     let image_arg = image.to_string_lossy();
     let mount_arg = mount.to_string_lossy();
+    let mut why: Option<String> = None;
     loop {
-        let left = until.saturating_duration_since(Instant::now());
-        let _ = hdiutil(
-            &["attach", &image_arg, "-mountpoint", &mount_arg],
-            left.min(ATTACH_TIMEOUT),
-        );
-        if mounted_at(image, mount) {
+        let left = until
+            .saturating_duration_since(r.now())
+            .saturating_sub(INFO_SLICE)
+            .min(ATTACH_TIMEOUT);
+        if left < MIN_ATTACH_TRY {
+            break;
+        }
+        let tried = hdiutil(r, &["attach", &image_arg, "-mountpoint", &mount_arg], left);
+        let seen = attached_until(r, until).map(|list| {
+            list.into_iter()
+                .find(|a| a.image == image)
+                .and_then(|a| a.mount)
+        });
+        if seen.as_ref().is_some_and(|m| m.as_deref() == Some(mount)) {
             return Ok(hidden);
         }
-        if Instant::now() + ATTACH_RETRY >= until {
-            return Err(format!(
-                "detached and not attached again at {}; the next run retries, or: hdiutil attach {image_arg:?} -mountpoint {mount_arg:?}",
-                mount.display()
-            ));
+        why = Some(match (tried, seen) {
+            (Ran::Finished(o), Some(Some(other))) if o.success => format!(
+                "hdiutil attach succeeded, but the volume is at {}",
+                other.display()
+            ),
+            (Ran::Finished(o), None) if o.success => {
+                "hdiutil attach succeeded, but hdiutil info did not answer to confirm it".into()
+            }
+            (Ran::Finished(o), _) if o.success => {
+                "hdiutil attach succeeded, but hdiutil info shows no volume at the mount point"
+                    .into()
+            }
+            (Ran::Finished(o), _) => {
+                hdiutil_error(&o.stderr).unwrap_or_else(|| "hdiutil attach failed".into())
+            }
+            (Ran::NotStarted(e), _) => format!("hdiutil attach could not start: {e}"),
+            // A try killed at its timeout says less than an earlier reason.
+            (Ran::TimedOut, _) => why
+                .take()
+                .unwrap_or_else(|| format!("hdiutil attach did not finish in {}s", left.as_secs())),
+        });
+        if r.now() + ATTACH_RETRY >= until {
+            break;
         }
-        thread::sleep(ATTACH_RETRY);
+        r.sleep(ATTACH_RETRY);
     }
+    let why = why.unwrap_or_else(|| "no time was left on the run's deadline to try".into());
+    Err(format!(
+        "detached: {} is not attached ({why}); the next run retries, or attach it now: hdiutil attach {image_arg:?} -mountpoint {mount_arg:?}",
+        mount.display()
+    ))
 }

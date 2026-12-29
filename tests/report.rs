@@ -7,7 +7,7 @@ use std::time::Duration;
 use target_gc::config::{canonical_roots, Settings};
 use target_gc::disk::{parse_df, Level, Space};
 use target_gc::install::{launchd_plist, systemd_service, LABEL};
-use target_gc::state::{hook_line, Record};
+use target_gc::state::{hook_line, rfc3339, Record};
 use target_gc::toml_subset::Config;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -200,4 +200,11 @@ fn the_schedule_runs_the_installed_binary_hourly() {
     assert!(amp.contains("/a&amp;b/target-gc"));
     assert!(systemd_service(Path::new("/usr/local/bin/target-gc"))
         .contains("ExecStart=/usr/local/bin/target-gc run --quiet"));
+}
+
+#[test]
+fn the_scheduled_log_dates_each_run_in_rfc3339() {
+    assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+    assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+    assert_eq!(rfc3339(1_798_563_661), "2026-12-29T17:01:01Z");
 }

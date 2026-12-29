@@ -40,7 +40,7 @@ jobs:
           printf 'x\n' > "$fx/js/lib/target/es5.js"
           old=$(date -u -d '40 days ago' +%Y%m%d%H%M 2>/dev/null || date -u -v-40d +%Y%m%d%H%M)
           find "$fx" -exec touch -t "$old" {} +
-          printf '[target-gc]\nroots = ["%s"]\n' "$fx" > "$fx/gc.toml"
+          printf '[target-gc]\nroots = ["%s"]\nkeep_free = "0%%"\ntarget_free = "0%%"\n' "$fx" > "$fx/gc.toml"
           XDG_STATE_HOME="$fx/state" "$bin" run --config "$fx/gc.toml"
           [ ! -e "$fx/crate/target" ] || { echo "tagged build dir survived"; exit 1; }
           [ -e "$fx/js/lib/target/es5.js" ] || { echo "a directory merely named target was deleted"; exit 1; }

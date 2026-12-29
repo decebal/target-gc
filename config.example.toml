@@ -64,8 +64,18 @@ compact_images = []
 compact_min_size = "10G"
 
 # A process with a file open on the image defers the compaction to the next
-# run, unless every holder is one of these; then the detach is forced.
+# run, unless every holder is one of these; then, if the detach is refused,
+# they are sent SIGTERM and the plain detach is tried again. Never forced.
+# Still held after that: not tried again until compact_min_size more is freed.
 compact_force_holders = ["rust-analyzer-proc-macro-srv"]
+
+# Seconds one run may take, at most 270 (the job's ceiling is 300). Every
+# helper and delete stops at it. Compaction runs first and starts only with
+# 225 s left, the worst case of a whole cycle; with the run's start-up checks
+# that needs at least 240, and below 240 a due image fails with "raise
+# deadline_secs". A scan that compaction leaves less than 70 s waits for the
+# next run.
+deadline_secs = "240"
 
 # Paths never touched.
 protect = []

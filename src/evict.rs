@@ -12,15 +12,21 @@
 //! A Cargo that starts during step 3 waits on the lock, then finds no build
 //! directory and creates a fresh one — a cold build, never a half-deleted
 //! one. A run killed during step 4 leaves a `.target-gc-trash.*` directory
-//! that the next run finds and finishes. The delete removes `CACHEDIR.TAG`
+//! that the next run finds and finishes, and so does a delete stopped at the
+//! run's deadline ([`crate::delete`]). The delete removes `CACHEDIR.TAG`
 //! last, so an interrupted one still leaves a directory the next run
 //! recognises; a tag deleted first stranded 7.5 G that no run would touch.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::discover::{is_cargo_build_dir, last_activity, TAG, TRASH_PREFIX};
+use crate::delete::{self, Removed};
+
+use crate::discover::{
+    has_cargo_tag, is_cargo_build_dir, is_empty_dir, last_activity, CARGO_TAG, TAG, TRASH_PREFIX,
+};
 use crate::liveness::{hold_locks, owner, Evidence};
 use crate::Target;
 
@@ -30,17 +36,26 @@ pub enum Refusal {
     Skipped(String),
     /// The directory could not be moved or deleted.
     Failed(String),
+    /// Renamed aside; the delete stopped at the run's deadline and the next
+    /// run finishes it.
+    Stopped(String),
 }
 
 impl Refusal {
     pub fn reason(&self) -> &str {
         match self {
-            Refusal::Skipped(r) | Refusal::Failed(r) => r,
+            Refusal::Skipped(r) | Refusal::Failed(r) | Refusal::Stopped(r) => r,
         }
     }
 }
 
-pub fn evict(target: &Target, evidence: &[Evidence], writers: &[String]) -> Result<(), Refusal> {
+/// The delete stops at `until`, leaving the trash directory to the next run.
+pub fn evict(
+    target: &Target,
+    evidence: &[Evidence],
+    writers: &[String],
+    until: Instant,
+) -> Result<(), Refusal> {
     let path = &target.path;
     let meta = fs::symlink_metadata(path)
         .map_err(|e| Refusal::Skipped(format!("no longer readable: {e}")))?;
@@ -62,6 +77,11 @@ pub fn evict(target: &Target, evidence: &[Evidence], writers: &[String]) -> Resu
         )));
     }
 
+    if Instant::now() >= until {
+        return Err(Refusal::Stopped(
+            "the run's deadline came before the rename; the next run evicts it".into(),
+        ));
+    }
     let locks = hold_locks(path).map_err(|lock| {
         Refusal::Skipped(format!("build running (lock held: {})", lock.display()))
     })?;
@@ -70,45 +90,51 @@ pub fn evict(target: &Target, evidence: &[Evidence], writers: &[String]) -> Resu
     drop(locks);
     renamed.map_err(|e| Refusal::Failed(format!("rename aside failed: {e}")))?;
 
-    remove_tag_last(&trash).map_err(|e| {
-        Refusal::Failed(format!(
+    match remove_tag_last(&trash, until) {
+        Ok(Removed::All) => Ok(()),
+        Ok(Removed::Stopped) => Err(Refusal::Stopped(format!(
+            "renamed to {}; the delete stopped at the run's deadline and the next run finishes it",
+            trash.display()
+        ))),
+        Err(e) => Err(Refusal::Failed(format!(
             "renamed to {} but the delete failed ({e}); the next run finishes it",
             trash.display()
-        ))
-    })
+        ))),
+    }
 }
 
-/// Finish deleting a build directory an interrupted run renamed aside.
-pub fn remove_trash(trash: &Path) -> Result<(), String> {
+/// Finish deleting a build directory an interrupted run renamed aside, or as
+/// much of it as fits before `until`.
+pub fn remove_trash(trash: &Path, until: Instant) -> Result<Removed, String> {
     let is_ours = trash
         .file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with(TRASH_PREFIX));
+    if is_ours && is_empty_dir(trash) {
+        fs::remove_dir(trash).map_err(|e| format!("{}: {e}", trash.display()))?;
+        return Ok(Removed::All);
+    }
     if !is_ours || !is_cargo_build_dir(trash) {
         return Err(format!(
             "{} is not a target-gc trash directory",
             trash.display()
         ));
     }
-    remove_tag_last(trash).map_err(|e| format!("{}: {e}", trash.display()))
+    remove_tag_last(trash, until).map_err(|e| format!("{}: {e}", trash.display()))
 }
 
-/// Delete a build directory, its `CACHEDIR.TAG` after everything else.
-fn remove_tag_last(dir: &Path) -> std::io::Result<()> {
+/// Delete a build directory, its `CACHEDIR.TAG` after everything else. One
+/// Cargo never tagged is recognised by `.rustc_info.json` and its profile
+/// locks, which the delete can take first; it is tagged before anything goes.
+fn remove_tag_last(dir: &Path, until: Instant) -> std::io::Result<Removed> {
     if !fs::symlink_metadata(dir)?.is_dir() {
         return Err(std::io::Error::other("not a directory"));
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name() == TAG {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
+    let tag = dir.join(TAG);
+    let real_file = fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file());
+    if !real_file || !has_cargo_tag(dir) {
+        delete::replace_file(&tag, CARGO_TAG.as_bytes())?;
     }
-    fs::remove_dir_all(dir)
+    delete::tree_except(dir, Some(OsStr::new(TAG)), until)
 }
 
 fn trash_path(path: &Path) -> PathBuf {

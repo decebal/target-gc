@@ -8,7 +8,7 @@
 //! moved by `CARGO_TARGET_DIR` or `build.target-dir` may be called anything.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use crate::{node, Target};
@@ -21,6 +21,12 @@ const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 /// What Cargo writes on the tag's second line. Other tools use the same
 /// signature for their own caches, so the signature alone is not enough.
 const CARGO_TAG_MARK: &str = "created by cargo";
+/// The tag as Cargo writes it, given to an untagged build directory once it
+/// is renamed aside so a delete that stops partway still leaves it
+/// recognisable.
+pub const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by cargo.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
 /// Cargo's cache of `rustc -vV`, written at the root of every build directory.
 const RUSTC_INFO: &str = ".rustc_info.json";
 
@@ -115,7 +121,8 @@ pub fn find(walk: &Walk<'_>) -> Found {
                 continue;
             }
             if name.starts_with(TRASH_PREFIX) {
-                if is_cargo_build_dir(&path) {
+                // Empty: a run stopped between the tag and the directory.
+                if is_cargo_build_dir(&path) || is_empty_dir(&path) {
                     found.trash.push(path);
                 }
                 continue;
@@ -152,7 +159,39 @@ pub fn is_cargo_build_dir(dir: &Path) -> bool {
     has_cargo_tag(dir) || is_untagged_cargo_build_dir(dir)
 }
 
-fn has_cargo_tag(dir: &Path) -> bool {
+/// A directory, not a symlink to one. A path built under a build directory
+/// and then deleted from must pass this at every level it was not listed at,
+/// or the delete lands in whatever the link points at.
+pub fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// `path` lies inside `root`, and `root` and every directory between them is
+/// a real directory, so a delete of `path` cannot land outside `root`.
+pub fn reached_without_links(root: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<Component> = rest.components().collect();
+    let Some((_, between)) = parts.split_last() else {
+        return false;
+    };
+    if !is_real_dir(root) || !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    let mut dir = root.to_path_buf();
+    between.iter().all(|c| {
+        dir.push(c);
+        is_real_dir(&dir)
+    })
+}
+
+/// A real directory (not a symlink) with nothing in it.
+pub fn is_empty_dir(dir: &Path) -> bool {
+    is_real_dir(dir) && fs::read_dir(dir).is_ok_and(|mut rd| rd.next().is_none())
+}
+
+pub fn has_cargo_tag(dir: &Path) -> bool {
     let Ok(tag) = fs::read_to_string(dir.join(TAG)) else {
         return false;
     };
@@ -188,6 +227,19 @@ pub fn profile_dirs(target: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// Every profile's `deps/` in a build directory, none of them reached
+/// through a symlink: empty when `target` is itself a link.
+pub fn deps_dirs(target: &Path) -> Vec<PathBuf> {
+    if !is_real_dir(target) {
+        return Vec::new();
+    }
+    profile_dirs(target)
+        .into_iter()
+        .map(|p| p.join("deps"))
+        .filter(|d| is_real_dir(d))
+        .collect()
 }
 
 /// When Cargo last wrote into this build directory.

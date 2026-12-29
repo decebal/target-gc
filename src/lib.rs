@@ -25,12 +25,14 @@ use std::time::{Duration, SystemTime};
 pub mod bounded;
 pub mod compact;
 pub mod config;
+pub mod delete;
 pub mod discover;
 pub mod disk;
 pub mod evict;
 pub mod install;
 pub mod liveness;
 pub mod node;
+pub mod phases;
 pub mod plan;
 pub mod propose;
 pub mod protect;
@@ -39,6 +41,18 @@ pub mod skill;
 pub mod state;
 pub mod toml_subset;
 pub mod trim;
+
+/// What a scan needs of the run's deadline for its helpers: `df` and the
+/// process snapshot.
+pub const SCAN_SHARE: Duration = disk::DF_TIMEOUT.saturating_add(liveness::LSOF_TIMEOUT);
+
+/// Whether the scan runs after the compactions. It is skipped only when they
+/// are what left it less than [`SCAN_SHARE`], so the run still ends inside
+/// its deadline; a deadline shorter than that from the start still scans,
+/// each helper cut to what is left.
+pub fn scan_fits(before_compaction: Duration, left: Duration) -> bool {
+    left >= SCAN_SHARE || before_compaction < SCAN_SHARE
+}
 
 pub const HOUR: Duration = Duration::from_secs(3_600);
 pub const DAY: Duration = Duration::from_secs(86_400);

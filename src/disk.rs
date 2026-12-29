@@ -8,12 +8,12 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bounded;
 
 const DF: &str = "/bin/df";
-const DF_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DF_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Space {
@@ -78,11 +78,21 @@ pub fn parse_df(output: &str) -> Option<Space> {
 }
 
 pub fn space(path: &Path) -> Option<Space> {
-    let mut cmd = Command::new(DF);
-    cmd.arg("-Pk").arg(path);
-    let out = bounded::run(cmd, DF_TIMEOUT)?;
+    space_until(path, Instant::now() + DF_TIMEOUT)
+}
+
+/// [`space`], never past `until`.
+pub fn space_until(path: &Path, until: Instant) -> Option<Space> {
+    let left = DF_TIMEOUT.min(until.saturating_duration_since(Instant::now()));
+    let out = bounded::run(df_command(path), left)?;
     if !out.success {
         return None;
     }
     parse_df(&out.stdout)
+}
+
+pub fn df_command(path: &Path) -> Command {
+    let mut cmd = Command::new(DF);
+    cmd.arg("-Pk").arg(path);
+    cmd
 }
